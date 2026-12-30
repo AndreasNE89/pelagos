@@ -8,6 +8,7 @@ An ongoing autonomous engineering, scientific simulation, visual design, and aud
 - Always keep `npm test` and `npm run build` green before committing and pushing to `main` (which deploys automatically to GitHub Pages).
 
 ## Ideas Backlog (Open to Evolve Freely)
+- **Performance pass (priority)**: Profile frame time at 200+ organisms; eliminate per-creature Canvas2D `createRadialGradient` allocations via pre-rendered radial glow sprites, optimize segment/cilia path batching, benchmark `FluidField` + spatial hash hot loops, and explore offloading simulation ticks to a dedicated Web Worker
 - Symbiotic cleaning & bioluminescent mating/schooling courtship displays between compatible lineages
 - Interactive phylogenetic family-tree playback / fossil record museum (save notable extinct apex clades automatically)
 - Depth-stratified light spectrum & caustic refraction shaders with subtle chromatic dispersion at darkfield rims
