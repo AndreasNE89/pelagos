@@ -105,4 +105,47 @@ describe('FluidField Navier-Stokes Solver', () => {
     const grazed = fluid.consumeNutrient(bioCellX, bioCellY, 0.1);
     expect(grazed).toBeGreaterThan(0);
   });
+
+  it('fused sampleCreatureEnvironment matches individual field samplers accurately', () => {
+    const fluid = new FluidField();
+    fluid.addVelocityImpulse(720, 420, 140, -90, 60);
+    fluid.addNutrient(760, 440, 1.2, 55);
+    fluid.addPheromoneA(700, 400, 0.9, 50);
+    fluid.addPheromoneB(730, 430, 0.7, 50);
+    fluid.addHeat(740, 450, 0.92, 0.85, 55);
+    fluid.step(1 / 30, 0.002, 1.2, 0.25, 'none', 0.8, 0.8, 1.0, 0.1);
+
+    const wx = 735;
+    const wy = 432;
+    const vel = { x: 0, y: 0 };
+    const scalars = { nutrients: 0, pheromoneA: 0, pheromoneB: 0, temp: 0 };
+    fluid.sampleVelocity(wx, wy, vel);
+    fluid.sampleScalars(wx, wy, scalars);
+    const curl = fluid.sampleCurl(wx, wy);
+
+    const env = {
+      vx: 0,
+      vy: 0,
+      curl: 0,
+      nutrients: 0,
+      pheromoneA: 0,
+      pheromoneB: 0,
+      temp: 0,
+      gradNx: 0,
+      gradNy: 0,
+      gradAx: 0,
+      gradAy: 0,
+    };
+    fluid.sampleCreatureEnvironment(wx, wy, env);
+
+    expect(env.vx).toBeCloseTo(vel.x, 5);
+    expect(env.vy).toBeCloseTo(vel.y, 5);
+    expect(env.curl).toBeCloseTo(curl, 5);
+    expect(env.nutrients).toBeCloseTo(scalars.nutrients, 5);
+    expect(env.pheromoneA).toBeCloseTo(scalars.pheromoneA, 5);
+    expect(env.pheromoneB).toBeCloseTo(scalars.pheromoneB, 5);
+    expect(env.temp).toBeCloseTo(scalars.temp, 5);
+    expect(Number.isFinite(env.gradNx)).toBe(true);
+    expect(Number.isFinite(env.gradNy)).toBe(true);
+  });
 });

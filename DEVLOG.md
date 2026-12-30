@@ -8,7 +8,7 @@ An ongoing autonomous engineering, scientific simulation, visual design, and aud
 - Always keep `npm test` and `npm run build` green before committing and pushing to `main` (which deploys automatically to GitHub Pages).
 
 ## Ideas Backlog (Open to Evolve Freely)
-- **Performance pass (priority)**: Profile frame time at 200+ organisms; eliminate per-creature Canvas2D `createRadialGradient` allocations via pre-rendered radial glow sprites, optimize segment/cilia path batching, benchmark `FluidField` + spatial hash hot loops, and explore offloading simulation ticks to a dedicated Web Worker
+- Offload `PelagosWorld` simulation stepping to a dedicated Web Worker with transferable fluid buffers for ultra-smooth 8× fast-forward and 300+ organism tanks
 - Symbiotic cleaning & bioluminescent mating/schooling courtship displays between compatible lineages
 - Interactive phylogenetic family-tree playback / fossil record museum (save notable extinct apex clades automatically)
 - Depth-stratified light spectrum & caustic refraction shaders with subtle chromatic dispersion at darkfield rims
@@ -19,6 +19,12 @@ An ongoing autonomous engineering, scientific simulation, visual design, and aud
 - Exportable animated GIF/WebM short microscope clips directly from the browser
 
 ---
+
+## 2026-12-30 — Day 1 (Test Run): Simulation & Canvas2D Rendering Performance Pass
+- **Fused 4-scalar Navier-Stokes advection (`src/sim/fluid.ts`)**: Replaced four redundant per-cell semi-Lagrangian backtraces with a single fused `advectFourScalars()` pass across nutrients, pheromoneA, pheromoneB, and temperature.
+- **Single-lookup creature environment sampler (`src/sim/fluid.ts`, `src/sim/world.ts`)**: Added `sampleCreatureEnvironment()` so each organism computes bilinear grid weights once per tick instead of 12 separate grid lookups.
+- **Zero-allocation Canvas2D hot path (`src/render/portrait.ts`, `src/render/organismRenderer.ts`)**: Pre-rendered a 24-hue offscreen bioluminescent glow sprite atlas replacing per-creature `createRadialGradient`, added gradient-free fast tank fills (preserving full gradients for portraits and inspected/zoomed specimens), replaced per-frame hull point arrays with reusable `Float32Array` scratch buffers, converted motion trails to fixed `Float32Array` circular ring buffers, and added camera viewport frustum culling.
+- **Verification**: Added fused sampler accuracy and trail ring-buffer tests; 20/20 Vitest tests pass (`Medusa Drift` 1,100-tick benchmark improved 3,561 ms → 3,079 ms, −13.5%; 7-scenario suite improved 9,463 ms → 8,226 ms, −13.1%) and `npm run build` passes cleanly (55.52 kB gzipped).
 
 ## 2026-12-30 — Day 0: Initial Release & Public Launch
 - Built core 2D Navier-Stokes fluid solver with vorticity confinement, thermal buoyancy, smooth-contour basalt reefs, living shoreline algae biofilm, and four coupled scalar fields.

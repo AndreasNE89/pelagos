@@ -1,5 +1,5 @@
 import { PelagosWorld } from '../sim/world';
-import { Creature, OpticalMode, ToolId, WORLD_HEIGHT, WORLD_WIDTH } from '../sim/types';
+import { Creature, OpticalMode, TRAIL_CAPACITY, ToolId, WORLD_HEIGHT, WORLD_WIDTH } from '../sim/types';
 import { Camera } from './camera';
 import { drawArticulatedOrganism } from './portrait';
 
@@ -83,6 +83,14 @@ export class OrganismRenderer {
     const tx = camera.viewWidth * 0.5 * this.dpr - camera.x * scale;
     const ty = camera.viewHeight * 0.5 * this.dpr - camera.y * scale;
 
+    // Visible world frustum with margin for fast off-screen culling when zoomed in
+    const halfVisW = (camera.viewWidth * 0.5) / camera.getScale() + 85;
+    const halfVisH = (camera.viewHeight * 0.5) / camera.getScale() + 85;
+    const visMinX = camera.x - halfVisW;
+    const visMaxX = camera.x + halfVisW;
+    const visMinY = camera.y - halfVisH;
+    const visMaxY = camera.y + halfVisH;
+
     ctx.save();
     ctx.setTransform(scale, 0, 0, scale, tx, ty);
 
@@ -90,7 +98,7 @@ export class OrganismRenderer {
     this.stepAndDrawMotes(ctx, world, overlay.mode, dt);
 
     // 1b. Tactile drifting organic detritus / phytoplankton food particles
-    this.drawDetritus(ctx, world);
+    this.drawDetritus(ctx, world, visMinX, visMaxX, visMinY, visMaxY);
 
     // 2. Hydrothermal vent chimneys & persistent directional current jets
     this.drawVents(ctx, world);
@@ -101,17 +109,22 @@ export class OrganismRenderer {
 
     // 3b. Optional bioluminescent motion ribbon trails
     if (overlay.showTrails) {
-      this.drawMotionTrails(ctx, world);
+      this.drawMotionTrails(ctx, world, visMinX, visMaxX, visMinY, visMaxY);
     }
 
-    // 4. All living articulated organisms
+    // 4. All visible articulated organisms (gradient-free fast tank mode except zoomed/selected specimens!)
     let selected: Creature | null = null;
     const highlightSp = overlay.highlightSpeciesId;
+    const useFastTank = camera.zoom < 1.85;
 
     for (let i = 0; i < world.creatures.length; i++) {
       const c = world.creatures[i];
-      if (c.id === overlay.selectedCreatureId) {
+      const isSelected = c.id === overlay.selectedCreatureId;
+      if (isSelected) {
         selected = c;
+      }
+      if (c.x < visMinX || c.x > visMaxX || c.y < visMinY || c.y > visMaxY) {
+        continue;
       }
 
       let neuralSum = 0;
@@ -127,6 +140,7 @@ export class OrganismRenderer {
         mutagenGlow: c.mutagenGlow,
         damageFlash: c.damageFlash,
         neuralPulse,
+        fastTankMode: useFastTank && !isSelected,
       });
 
       if (highlightSp !== null && c.speciesId === highlightSp) {
@@ -219,25 +233,32 @@ export class OrganismRenderer {
     ctx.restore();
   }
 
-  private drawDetritus(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {
+  private drawDetritus(
+    ctx: CanvasRenderingContext2D,
+    world: PelagosWorld,
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number
+  ): void {
     const list = world.detritus;
     if (list.length === 0) return;
-    ctx.save();
     for (let i = 0; i < list.length; i++) {
       const m = list[i];
+      if (m.x < minX || m.x > maxX || m.y < minY || m.y > maxY) continue;
       const lifeFade = Math.min(1, m.age * 2.2) * Math.min(1, (m.maxAge - m.age) * 0.25);
       if (lifeFade <= 0.02) continue;
-      ctx.fillStyle = `hsla(${Math.round(m.hue)}, 72%, 74%, ${(0.58 * lifeFade).toFixed(3)})`;
+      const h = Math.round(m.hue);
+      ctx.fillStyle = `hsla(${h}, 72%, 74%, ${(0.58 * lifeFade).toFixed(2)})`;
       ctx.beginPath();
       ctx.arc(m.x, m.y, m.radius, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = `hsla(${Math.round(m.hue)}, 86%, 84%, ${(0.18 * lifeFade).toFixed(3)})`;
+      ctx.fillStyle = `hsla(${h}, 86%, 84%, ${(0.18 * lifeFade).toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(m.x, m.y, m.radius * 2.4, 0, Math.PI * 2);
+      ctx.arc(m.x, m.y, m.radius * 2.3, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.restore();
   }
 
   private drawJets(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {
@@ -274,25 +295,36 @@ export class OrganismRenderer {
     }
   }
 
-  private drawMotionTrails(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {
-    ctx.save();
+  private drawMotionTrails(
+    ctx: CanvasRenderingContext2D,
+    world: PelagosWorld,
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number
+  ): void {
     ctx.lineCap = 'round';
     for (let i = 0; i < world.creatures.length; i++) {
       const c = world.creatures[i];
-      const tr = c.trail;
-      if (tr.length < 3) continue;
+      const count = c.trailCount;
+      if (count < 3) continue;
+      if (c.x < minX - 120 || c.x > maxX + 120 || c.y < minY - 120 || c.y > maxY + 120) continue;
+
+      const start = (c.trailHead - count + TRAIL_CAPACITY) % TRAIL_CAPACITY;
       const hue = Math.round(c.genome.hue);
-      for (let s = 1; s < tr.length; s++) {
-        const frac = s / tr.length;
-        ctx.strokeStyle = `hsla(${hue}, 82%, 74%, ${(frac * frac * 0.56).toFixed(3)})`;
+      let prevIdx = start;
+      for (let s = 1; s < count; s++) {
+        const curIdx = (start + s) % TRAIL_CAPACITY;
+        const frac = s / count;
+        ctx.strokeStyle = `hsla(${hue}, 82%, 74%, ${(frac * frac * 0.56).toFixed(2)})`;
         ctx.lineWidth = Math.max(0.95, frac * 3.1 * c.genome.bodyScale);
         ctx.beginPath();
-        ctx.moveTo(tr[s - 1].x, tr[s - 1].y);
-        ctx.lineTo(tr[s].x, tr[s].y);
+        ctx.moveTo(c.trailX[prevIdx], c.trailY[prevIdx]);
+        ctx.lineTo(c.trailX[curIdx], c.trailY[curIdx]);
         ctx.stroke();
+        prevIdx = curIdx;
       }
     }
-    ctx.restore();
   }
 
   private drawVents(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {

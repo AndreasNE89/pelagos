@@ -11,6 +11,7 @@ import {
   ScenarioDefinition,
   ScenarioWorldBuilder,
   SimEvent,
+  TRAIL_CAPACITY,
   TelemetryPoint,
   VisualPulse,
   WORLD_HEIGHT,
@@ -19,7 +20,7 @@ import {
   WorldRecordEntry,
   WorldSnapshotV1,
 } from './types';
-import { FluidField, ScalarSampleOut, Vec2Out } from './fluid';
+import { CreatureFluidEnv, FluidField, Vec2Out } from './fluid';
 import { PRNG, clamp, wrapAngle } from './prng';
 import { stepBrain } from './brain';
 import {
@@ -94,14 +95,19 @@ export class PelagosWorld {
 
   // Reusable scratch objects to keep GC silent inside hot loops
   private tmpVel: Vec2Out = { x: 0, y: 0 };
-  private tmpGradN: Vec2Out = { x: 0, y: 0 };
-  private tmpGradA: Vec2Out = { x: 0, y: 0 };
   private tmpRepulse: Vec2Out = { x: 0, y: 0 };
-  private tmpScalars: ScalarSampleOut = {
+  private tmpEnv: CreatureFluidEnv = {
+    vx: 0,
+    vy: 0,
+    curl: 0,
     nutrients: 0,
     pheromoneA: 0,
     pheromoneB: 0,
     temp: 0.26,
+    gradNx: 0,
+    gradNy: 0,
+    gradAx: 0,
+    gradAy: 0,
   };
 
   constructor(seed = 20261230) {
@@ -865,12 +871,10 @@ export class PelagosWorld {
     const rightX = -sinA;
     const rightY = cosA;
 
-    // 1. Sample local fluid state & chemical gradients at creature head
-    this.fluid.sampleVelocity(c.x, c.y, this.tmpVel);
-    const localCurl = this.fluid.sampleCurl(c.x, c.y);
-    this.fluid.sampleScalars(c.x, c.y, this.tmpScalars);
-    this.fluid.sampleFieldGradient(this.fluid.nutrients, c.x, c.y, this.tmpGradN);
-    this.fluid.sampleFieldGradient(this.fluid.pheromoneA, c.x, c.y, this.tmpGradA);
+    // 1. Fused single-lookup sample of fluid velocity, curl, chemistry & gradients at creature head
+    this.fluid.sampleCreatureEnvironment(c.x, c.y, this.tmpEnv);
+    const env = this.tmpEnv;
+    const localCurl = env.curl;
 
     // 2. Spatial neighbor pass: stereo photoreceptors, soft repulsion, predation, mating
     let leftFood = 0;
@@ -983,27 +987,27 @@ export class PelagosWorld {
     c.visionRightFood = rightFood;
     c.visionLeftThreat = leftThreat;
     c.visionRightThreat = rightThreat;
-    c.localTemp = this.tmpScalars.temp;
-    c.localNutrient = this.tmpScalars.nutrients;
-    c.localFluidRelX = (this.tmpVel.x - c.vx) * cosA + (this.tmpVel.y - c.vy) * sinA;
-    c.localFluidRelY = -(this.tmpVel.x - c.vx) * sinA + (this.tmpVel.y - c.vy) * cosA;
+    c.localTemp = env.temp;
+    c.localNutrient = env.nutrients;
+    c.localFluidRelX = (env.vx - c.vx) * cosA + (env.vy - c.vy) * sinA;
+    c.localFluidRelY = -(env.vx - c.vx) * sinA + (env.vy - c.vy) * cosA;
 
     // 3. Populate 12 normalized sensory channels for the CTRNN brain
     const inp = c.lastInputs;
     // Lateral chemical gradients projected onto right-hand axis (+ = richer on right, - = richer on left)
-    const gradNRight = (this.tmpGradN.x * rightX + this.tmpGradN.y * rightY) * 28 * g.chemoGain;
-    const gradARight = (this.tmpGradA.x * rightX + this.tmpGradA.y * rightY) * 26 * g.chemoGain;
-    const tempDiff = this.tmpScalars.temp - g.preferredTemp;
+    const gradNRight = (env.gradNx * rightX + env.gradNy * rightY) * 28 * g.chemoGain;
+    const gradARight = (env.gradAx * rightX + env.gradAy * rightY) * 26 * g.chemoGain;
+    const tempDiff = env.temp - g.preferredTemp;
     const thermalComfort = 1 - clamp(Math.abs(tempDiff) / Math.max(0.1, g.tempTolerance), 0, 2);
 
     inp[0] = clamp(leftFood, 0, 1);
     inp[1] = clamp(rightFood, 0, 1);
     inp[2] = clamp(leftThreat, 0, 1);
     inp[3] = clamp(rightThreat, 0, 1);
-    inp[4] = clamp(this.tmpScalars.nutrients * 0.85, 0, 1.5);
+    inp[4] = clamp(env.nutrients * 0.85, 0, 1.5);
     inp[5] = Math.tanh(gradNRight);
     inp[6] = Math.tanh(gradARight);
-    inp[7] = clamp(this.tmpScalars.pheromoneB * 1.4, 0, 1.5);
+    inp[7] = clamp(env.pheromoneB * 1.4, 0, 1.5);
     inp[8] = Math.tanh(localCurl * 0.45);
     inp[9] = clamp(thermalComfort, -1, 1);
     inp[10] = clamp((c.energy / c.maxEnergy) * 2 - 1, -1, 1);
@@ -1098,16 +1102,16 @@ export class PelagosWorld {
     c.vy += (newSin * thrustAccel + sepY) * dt;
 
     // Anisotropic hydrodynamic drag against local Navier-Stokes fluid velocity
-    const relVx = c.vx - this.tmpVel.x;
-    const relVy = c.vy - this.tmpVel.y;
+    const relVx = c.vx - env.vx;
+    const relVy = c.vy - env.vy;
     const vPar = relVx * newCos + relVy * newSin;
     const vPerp = -relVx * newSin + relVy * newCos;
     const dragPar = Math.exp(-(1.35 + g.spineArmor * 0.55) * dt);
     const dragPerp = Math.exp(-(4.6 + g.aspectRatio * 1.4) * dt);
     const dampedPar = vPar * dragPar;
     const dampedPerp = vPerp * dragPerp;
-    c.vx = this.tmpVel.x + dampedPar * newCos - dampedPerp * newSin;
-    c.vy = this.tmpVel.y + dampedPar * newSin + dampedPerp * newCos;
+    c.vx = env.vx + dampedPar * newCos - dampedPerp * newSin;
+    c.vy = env.vy + dampedPar * newSin + dampedPerp * newCos;
 
     // Clamp max velocity
     const speed = Math.hypot(c.vx, c.vy);
@@ -1184,10 +1188,12 @@ export class PelagosWorld {
     c.y = nextY;
     c.distanceTraveled += Math.hypot(c.x - prevX, c.y - prevY);
 
-    // Record compact ribbon trail history every 3 ticks
+    // Record zero-allocation circular trail ring buffer every 3 ticks
     if (this.tick % 3 === 0) {
-      c.trail.push({ x: c.x, y: c.y });
-      if (c.trail.length > 18) c.trail.shift();
+      c.trailX[c.trailHead] = c.x;
+      c.trailY[c.trailHead] = c.y;
+      c.trailHead = (c.trailHead + 1) % TRAIL_CAPACITY;
+      if (c.trailCount < TRAIL_CAPACITY) c.trailCount++;
     }
 
     // 6. Update articulated trailing spine kinematics
@@ -1226,9 +1232,9 @@ export class PelagosWorld {
 
     // Hydrothermal chemosynthesis (rewards thermophilic clades living near hot mineral vents!)
     let chemoGain = 0;
-    if (this.tmpScalars.temp > 0.36 && g.preferredTemp > 0.36) {
-      const heatFactor = clamp((this.tmpScalars.temp - 0.32) * 1.9, 0, 1.25);
-      const tempRatio = (this.tmpScalars.temp - g.preferredTemp) / Math.max(0.16, g.tempTolerance);
+    if (env.temp > 0.36 && g.preferredTemp > 0.36) {
+      const heatFactor = clamp((env.temp - 0.32) * 1.9, 0, 1.25);
+      const tempRatio = (env.temp - g.preferredTemp) / Math.max(0.16, g.tempTolerance);
       const specFit = Math.exp(-(tempRatio * tempRatio));
       chemoGain = heatFactor * specFit * (1 - g.trophic * 0.62) * 11.2 * dt;
     }
@@ -1245,7 +1251,7 @@ export class PelagosWorld {
     const swimCost = (thrustDrive * 0.92 + burstDrive * 3.2) * (0.55 + g.bodyScale * 0.45);
 
     // Thermal mismatch penalty
-    const thermalDelta = Math.abs(this.tmpScalars.temp - g.preferredTemp) / Math.max(0.12, g.tempTolerance);
+    const thermalDelta = Math.abs(env.temp - g.preferredTemp) / Math.max(0.12, g.tempTolerance);
     const thermalPenalty = thermalDelta > 1.05 ? (thermalDelta - 1.05) * 2.2 : 0;
 
     c.energy = clamp(c.energy + photoGain + grazeGain + chemoGain - (basalCost + swimCost + thermalPenalty) * dt, 0, c.maxEnergy);
@@ -1399,6 +1405,11 @@ export class PelagosWorld {
     const maxHealth = 52 + genome.bodyScale * 38 + genome.spineArmor * 26;
     const lifespan = 110 + genome.bodyScale * 68 + this.rng.range(-15, 25);
 
+    const trailX = new Float32Array(TRAIL_CAPACITY);
+    const trailY = new Float32Array(TRAIL_CAPACITY);
+    trailX[0] = x;
+    trailY[0] = y;
+
     return {
       id: this.nextCreatureId++,
       speciesId,
@@ -1414,7 +1425,10 @@ export class PelagosWorld {
       angle,
       angularVel: 0,
       segments: this.buildSegments(x, y, angle, genome),
-      trail: [{ x, y }],
+      trailX,
+      trailY,
+      trailHead: 1,
+      trailCount: 1,
       phase: this.rng.range(0, Math.PI * 2),
       swimDrive: 0.4,
       turnDrive: 0,

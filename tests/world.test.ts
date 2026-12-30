@@ -132,4 +132,19 @@ describe('PelagosWorld Simulation & Evolution', () => {
     expect(world.creatures.length).toBeGreaterThan(45);
     expect(nonPredators).toBeGreaterThan(25);
   }, 15000);
+
+  it('maintains bounded circular trail ring buffers without reallocating', () => {
+    const world = new PelagosWorld();
+    world.loadScenario(getScenarioById('tidepool-dawn'));
+    const c = world.creatures[0];
+    const origBufX = c.trailX;
+    for (let t = 0; t < 80; t++) world.step();
+    const stillAlive = world.getCreatureById(c.id);
+    if (stillAlive) {
+      expect(stillAlive.trailX).toBe(origBufX);
+      expect(stillAlive.trailCount).toBe(18);
+      expect(stillAlive.trailHead).toBeGreaterThanOrEqual(0);
+      expect(stillAlive.trailHead).toBeLessThan(18);
+    }
+  });
 });

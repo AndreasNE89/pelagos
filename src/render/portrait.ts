@@ -9,6 +9,45 @@ export interface OrganismRenderStyle {
   mutagenGlow?: number;
   damageFlash?: number;
   neuralPulse?: number;
+  /** Skip per-creature CanvasGradient allocations in full-tank mode (uses pre-baked glow sprites + fast translucent fills). */
+  fastTankMode?: boolean;
+}
+
+// Pre-allocated scratch buffers for hull contour coordinates (zero per-frame array/object GC!)
+const scratchLeftX = new Float32Array(12);
+const scratchLeftY = new Float32Array(12);
+const scratchRightX = new Float32Array(12);
+const scratchRightY = new Float32Array(12);
+
+// Lazy pre-rendered offscreen bioluminescent glow sprite atlas (24 hues x 15 deg, 64x64)
+const GLOW_BUCKETS = 24;
+const GLOW_SIZE = 64;
+let glowAtlas: HTMLCanvasElement[] | null = null;
+
+function getGlowSprite(hue: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (!glowAtlas) {
+    glowAtlas = new Array(GLOW_BUCKETS);
+    for (let i = 0; i < GLOW_BUCKETS; i++) {
+      const hDeg = i * (360 / GLOW_BUCKETS);
+      const cv = document.createElement('canvas');
+      cv.width = GLOW_SIZE;
+      cv.height = GLOW_SIZE;
+      const gctx = cv.getContext('2d');
+      if (gctx) {
+        const half = GLOW_SIZE * 0.5;
+        const grad = gctx.createRadialGradient(half, half, 1, half, half, half);
+        grad.addColorStop(0, `hsla(${hDeg}, 82%, 72%, 1)`);
+        grad.addColorStop(0.52, `hsla(${hDeg}, 82%, 62%, 0.34)`);
+        grad.addColorStop(1, `hsla(${hDeg}, 82%, 55%, 0)`);
+        gctx.fillStyle = grad;
+        gctx.fillRect(0, 0, GLOW_SIZE, GLOW_SIZE);
+      }
+      glowAtlas[i] = cv;
+    }
+  }
+  const bucket = ((Math.round(hue / (360 / GLOW_BUCKETS)) % GLOW_BUCKETS) + GLOW_BUCKETS) % GLOW_BUCKETS;
+  return glowAtlas[bucket];
 }
 
 /**
@@ -37,18 +76,26 @@ export function drawArticulatedOrganism(
   const dmg = style.damageFlash ?? 0;
   const fillHue = dmg > 0.2 ? 8 : hue;
 
-  // 1. Soft bioluminescent darkfield scatter halo
+  // 1. Soft bioluminescent darkfield scatter halo (GPU sprite blit instead of per-creature createRadialGradient!)
   if (flash > 0.08 || g.photophore > 0.25) {
     const mid = segments[Math.floor(n * (plan === 'medusa' ? 0.15 : 0.4))];
     const glowR = (15 + n * 3.1 + (plan === 'medusa' ? 6 : 0)) * g.bodyScale * (0.85 + flash * 0.65);
     const glowHue = (style.mutagenGlow ?? 0) > 0.25 ? 286 : hue;
-    const grad = ctx.createRadialGradient(mid.x, mid.y, 1, mid.x, mid.y, glowR);
-    grad.addColorStop(0, `hsla(${glowHue}, 82%, 72%, ${(0.14 + flash * 0.26).toFixed(3)})`);
-    grad.addColorStop(1, `hsla(${glowHue}, 82%, 55%, 0)`);
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(mid.x, mid.y, glowR, 0, Math.PI * 2);
-    ctx.fill();
+    const sprite = getGlowSprite(glowHue);
+    if (sprite) {
+      const prevA = ctx.globalAlpha;
+      ctx.globalAlpha = prevA * (0.14 + flash * 0.26);
+      ctx.drawImage(sprite, mid.x - glowR, mid.y - glowR, glowR * 2, glowR * 2);
+      ctx.globalAlpha = prevA;
+    } else {
+      const grad = ctx.createRadialGradient(mid.x, mid.y, 1, mid.x, mid.y, glowR);
+      grad.addColorStop(0, `hsla(${glowHue}, 82%, 72%, ${(0.14 + flash * 0.26).toFixed(3)})`);
+      grad.addColorStop(1, `hsla(${glowHue}, 82%, 55%, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(mid.x, mid.y, glowR, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   // 2. Trailing Tentacles (primary signature of Medusae, also visible on crossbred chimeras!)
@@ -155,16 +202,15 @@ export function drawArticulatedOrganism(
     ctx.restore();
   }
 
-  // 8. Continuous Translucent Membrane Hull enveloping all articulated segments
-  const leftPts: Array<{ x: number; y: number }> = [];
-  const rightPts: Array<{ x: number; y: number }> = [];
-
+  // 8. Continuous Translucent Membrane Hull enveloping all articulated segments (zero-allocation scratch buffers)
   for (let i = 0; i < n; i++) {
     const seg = segments[i];
     const nx = -Math.sin(seg.angle);
     const ny = Math.cos(seg.angle);
-    leftPts.push({ x: seg.x - nx * seg.radius, y: seg.y - ny * seg.radius });
-    rightPts.push({ x: seg.x + nx * seg.radius, y: seg.y + ny * seg.radius });
+    scratchLeftX[i] = seg.x - nx * seg.radius;
+    scratchLeftY[i] = seg.y - ny * seg.radius;
+    scratchRightX[i] = seg.x + nx * seg.radius;
+    scratchRightY[i] = seg.y + ny * seg.radius;
   }
 
   const headTipX = head.x + Math.cos(head.angle) * head.radius * 1.18;
@@ -172,43 +218,45 @@ export function drawArticulatedOrganism(
   const tailTipX = tail.x - Math.cos(tail.angle) * tail.radius * 1.05;
   const tailTipY = tail.y - Math.sin(tail.angle) * tail.radius * 1.05;
 
-  ctx.save();
   ctx.beginPath();
   ctx.moveTo(headTipX, headTipY);
 
   for (let i = 0; i < n; i++) {
-    const p = rightPts[i];
-    const next = i < n - 1 ? rightPts[i + 1] : { x: tailTipX, y: tailTipY };
-    const mx = (p.x + next.x) * 0.5;
-    const my = (p.y + next.y) * 0.5;
-    ctx.quadraticCurveTo(p.x, p.y, mx, my);
+    const px = scratchRightX[i];
+    const py = scratchRightY[i];
+    const nx = i < n - 1 ? scratchRightX[i + 1] : tailTipX;
+    const ny = i < n - 1 ? scratchRightY[i + 1] : tailTipY;
+    ctx.quadraticCurveTo(px, py, (px + nx) * 0.5, (py + ny) * 0.5);
   }
   ctx.lineTo(tailTipX, tailTipY);
 
   for (let i = n - 1; i >= 0; i--) {
-    const p = leftPts[i];
-    const prev = i > 0 ? leftPts[i - 1] : { x: headTipX, y: headTipY };
-    const mx = (p.x + prev.x) * 0.5;
-    const my = (p.y + prev.y) * 0.5;
-    ctx.quadraticCurveTo(p.x, p.y, mx, my);
+    const px = scratchLeftX[i];
+    const py = scratchLeftY[i];
+    const nx = i > 0 ? scratchLeftX[i - 1] : headTipX;
+    const ny = i > 0 ? scratchLeftY[i - 1] : headTipY;
+    ctx.quadraticCurveTo(px, py, (px + nx) * 0.5, (py + ny) * 0.5);
   }
   ctx.closePath();
 
-  const bodyGrad = ctx.createLinearGradient(headTipX, headTipY, tailTipX, tailTipY);
   const baseA = 0.22 + g.membraneAlpha * 0.36;
-  bodyGrad.addColorStop(0, `hsla(${fillHue}, 66%, 56%, ${baseA.toFixed(3)})`);
-  bodyGrad.addColorStop(0.55, `hsla(${iridHue}, 62%, 34%, ${(baseA * 0.85).toFixed(3)})`);
-  bodyGrad.addColorStop(1, `hsla(${fillHue}, 58%, 26%, ${(baseA * 0.52).toFixed(3)})`);
-  ctx.fillStyle = bodyGrad;
+  if (style.fastTankMode) {
+    ctx.fillStyle = `hsla(${Math.round(fillHue)}, 64%, 44%, ${(baseA * 0.86).toFixed(2)})`;
+  } else {
+    const bodyGrad = ctx.createLinearGradient(headTipX, headTipY, tailTipX, tailTipY);
+    bodyGrad.addColorStop(0, `hsla(${fillHue}, 66%, 56%, ${baseA.toFixed(3)})`);
+    bodyGrad.addColorStop(0.55, `hsla(${iridHue}, 62%, 34%, ${(baseA * 0.85).toFixed(3)})`);
+    bodyGrad.addColorStop(1, `hsla(${fillHue}, 58%, 26%, ${(baseA * 0.52).toFixed(3)})`);
+    ctx.fillStyle = bodyGrad;
+  }
   ctx.fill();
 
   ctx.strokeStyle =
     dmg > 0.2
-      ? `rgba(255, 130, 110, 0.95)`
-      : `hsla(${hue}, 82%, ${Math.round(72 + flash * 16)}%, ${(0.68 + g.iridescence * 0.26).toFixed(3)})`;
+      ? 'rgba(255, 130, 110, 0.95)'
+      : `hsla(${Math.round(hue)}, 82%, ${Math.round(72 + flash * 16)}%, ${(0.68 + g.iridescence * 0.26).toFixed(2)})`;
   ctx.lineWidth = Math.max(0.95, 1.32 * g.bodyScale);
   ctx.stroke();
-  ctx.restore();
 
   // 9. Internal Anatomical Structures
   ctx.save();
@@ -342,12 +390,16 @@ function drawMedusaBell(
   ctx.quadraticCurveTo(-bellL * 0.12, -bellW * 0.45, -bellL * 0.38, -bellW);
   ctx.closePath();
 
-  const grad = ctx.createRadialGradient(bellL * 0.32, 0, bellW * 0.12, bellL * 0.15, 0, bellW * 1.25);
   const a0 = 0.34 + g.membraneAlpha * 0.32 + flash * 0.16;
-  grad.addColorStop(0, `hsla(${iridHue}, 84%, 76%, ${(a0 * 0.85).toFixed(3)})`);
-  grad.addColorStop(0.55, `hsla(${fillHue}, 72%, 44%, ${(a0 * 0.56).toFixed(3)})`);
-  grad.addColorStop(1, `hsla(${fillHue}, 84%, 64%, ${(a0 * 0.78).toFixed(3)})`);
-  ctx.fillStyle = grad;
+  if (style.fastTankMode) {
+    ctx.fillStyle = `hsla(${Math.round(fillHue)}, 74%, 52%, ${(a0 * 0.62).toFixed(2)})`;
+  } else {
+    const grad = ctx.createRadialGradient(bellL * 0.32, 0, bellW * 0.12, bellL * 0.15, 0, bellW * 1.25);
+    grad.addColorStop(0, `hsla(${iridHue}, 84%, 76%, ${(a0 * 0.85).toFixed(3)})`);
+    grad.addColorStop(0.55, `hsla(${fillHue}, 72%, 44%, ${(a0 * 0.56).toFixed(3)})`);
+    grad.addColorStop(1, `hsla(${fillHue}, 84%, 64%, ${(a0 * 0.78).toFixed(3)})`);
+    ctx.fillStyle = grad;
+  }
   ctx.fill();
 
   ctx.strokeStyle =
@@ -432,11 +484,15 @@ function drawPelagicWings(
     );
     ctx.closePath();
 
-    const wGrad = ctx.createLinearGradient(0, 0, tipX, tipY);
-    wGrad.addColorStop(0, `hsla(${fillHue}, 70%, 54%, ${(0.24 + g.membraneAlpha * 0.24).toFixed(3)})`);
-    wGrad.addColorStop(0.65, `hsla(${iridHue}, 78%, 68%, ${(0.18 + flash * 0.24).toFixed(3)})`);
-    wGrad.addColorStop(1, `hsla(${iridHue}, 88%, 82%, ${(0.34 + flash * 0.3).toFixed(3)})`);
-    ctx.fillStyle = wGrad;
+    if (style.fastTankMode) {
+      ctx.fillStyle = `hsla(${Math.round(iridHue)}, 78%, 64%, ${(0.24 + flash * 0.22).toFixed(2)})`;
+    } else {
+      const wGrad = ctx.createLinearGradient(0, 0, tipX, tipY);
+      wGrad.addColorStop(0, `hsla(${fillHue}, 70%, 54%, ${(0.24 + g.membraneAlpha * 0.24).toFixed(3)})`);
+      wGrad.addColorStop(0.65, `hsla(${iridHue}, 78%, 68%, ${(0.18 + flash * 0.24).toFixed(3)})`);
+      wGrad.addColorStop(1, `hsla(${iridHue}, 88%, 82%, ${(0.34 + flash * 0.3).toFixed(3)})`);
+      ctx.fillStyle = wGrad;
+    }
     ctx.fill();
 
     ctx.strokeStyle = `hsla(${iridHue}, 84%, 80%, ${(0.56 + flash * 0.3).toFixed(3)})`;

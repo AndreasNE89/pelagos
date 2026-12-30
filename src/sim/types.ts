@@ -92,10 +92,7 @@ export interface BodySegment {
   radius: number;
 }
 
-export interface TrailSample {
-  x: number;
-  y: number;
-}
+export const TRAIL_CAPACITY = 18;
 
 export interface Creature {
   id: number;
@@ -114,7 +111,11 @@ export interface Creature {
   angularVel: number;
 
   segments: BodySegment[];
-  trail: TrailSample[];
+  /** Zero-allocation circular ring buffer for motion ribbon trails */
+  trailX: Float32Array;
+  trailY: Float32Array;
+  trailHead: number;
+  trailCount: number;
   phase: number;
   swimDrive: number;
   turnDrive: number;
