@@ -1,0 +1,1593 @@
+import {
+  ArchetypeId,
+  BRAIN_INPUTS,
+  BRAIN_OUTPUTS,
+  BodySegment,
+  Creature,
+  CurrentJet,
+  DetritusMote,
+  Genome,
+  HydrothermalVent,
+  ScenarioDefinition,
+  ScenarioWorldBuilder,
+  SimEvent,
+  TelemetryPoint,
+  VisualPulse,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+  WorldConfig,
+  WorldRecordEntry,
+  WorldSnapshotV1,
+} from './types';
+import { FluidField, ScalarSampleOut, Vec2Out } from './fluid';
+import { PRNG, clamp, wrapAngle } from './prng';
+import { stepBrain } from './brain';
+import {
+  cloneGenome,
+  createArchetypeGenome,
+  crossoverGenome,
+  decodeDNA,
+  encodeDNA,
+  geneticDistance,
+  getBodyPlanKind,
+  getTrophicGuild,
+  mutateGenome,
+} from './genome';
+import { TaxonomyRegistry } from './taxonomy';
+
+const GRID_COLS = 32;
+const GRID_ROWS = 18;
+const MAX_CREATURES_CAP = 320;
+const FIXED_DT = 1 / 30; // Deterministic 30 Hz physics step (smooth, stable, fast-forward friendly)
+
+export function createDefaultConfig(): WorldConfig {
+  return {
+    sunlight: 1.0,
+    diurnalCycle: true,
+    diurnalPeriod: 2400, // ~80s full day/night at 1x
+    viscosity: 0.0028,
+    vorticity: 1.35,
+    mutationRate: 0.22,
+    ventIntensity: 1.0,
+    ambientTemp: 0.26,
+    nutrientRegen: 1.0,
+    carryingCapacity: 170,
+    westSunlightMultiplier: 1.0,
+    eastSunlightMultiplier: 1.0,
+    currentProfile: 'gentle-gyre',
+  };
+}
+
+/**
+ * Master Pelagos Simulation Engine.
+ * Couples incompressible Navier-Stokes fluid flow, chemical gradients, hydrothermal convection,
+ * articulated biomechanical swimming, CTRNN neuro-controllers, trophic ecology, and Darwinian speciation.
+ */
+export class PelagosWorld {
+  readonly fluid: FluidField;
+  readonly taxonomy: TaxonomyRegistry;
+
+  config: WorldConfig;
+  rng: PRNG;
+  tick = 0;
+  simTime = 0;
+  maxGeneration = 1;
+  scenarioId = 'tidepool-dawn';
+
+  creatures: Creature[] = [];
+  detritus: DetritusMote[] = [];
+  vents: HydrothermalVent[] = [];
+  jets: CurrentJet[] = [];
+  pulses: VisualPulse[] = [];
+  telemetry: TelemetryPoint[] = [];
+
+  /** Per-frame events drained by the audio engine & UI. */
+  pendingEvents: SimEvent[] = [];
+
+  private nextCreatureId = 1;
+  private nextVentId = 1;
+  private nextJetId = 1;
+
+  // Zero-allocation spatial hash buffers
+  private gridHead = new Int32Array(GRID_COLS * GRID_ROWS);
+  private gridNext = new Int32Array(MAX_CREATURES_CAP);
+
+  // Reusable scratch objects to keep GC silent inside hot loops
+  private tmpVel: Vec2Out = { x: 0, y: 0 };
+  private tmpGradN: Vec2Out = { x: 0, y: 0 };
+  private tmpGradA: Vec2Out = { x: 0, y: 0 };
+  private tmpRepulse: Vec2Out = { x: 0, y: 0 };
+  private tmpScalars: ScalarSampleOut = {
+    nutrients: 0,
+    pheromoneA: 0,
+    pheromoneB: 0,
+    temp: 0.26,
+  };
+
+  constructor(seed = 20261230) {
+    this.fluid = new FluidField();
+    this.taxonomy = new TaxonomyRegistry();
+    this.config = createDefaultConfig();
+    this.rng = new PRNG(seed);
+  }
+
+  /** Effective daylight factor in [0.18, 1.0] when diurnal cycle is active. */
+  getDiurnalLight(): number {
+    if (!this.config.diurnalCycle) return 1.0;
+    const phase = (this.tick / Math.max(200, this.config.diurnalPeriod)) * Math.PI * 2;
+    return 0.62 + 0.38 * Math.cos(phase);
+  }
+
+  getSunlightAt(x: number): number {
+    const half = x < WORLD_WIDTH * 0.5 ? this.config.westSunlightMultiplier : this.config.eastSunlightMultiplier;
+    return Math.max(0, this.config.sunlight * half * this.getDiurnalLight());
+  }
+
+  /** Load a curated wet-lab scenario deterministically from scratch. */
+  loadScenario(scenario: ScenarioDefinition, seedOverride?: number): void {
+    const seed = seedOverride ?? scenario.seed;
+    this.scenarioId = scenario.id;
+    this.rng = new PRNG(seed);
+    this.config = { ...createDefaultConfig(), ...scenario.config };
+    this.fluid.reset(this.config.ambientTemp);
+    this.taxonomy.reset();
+
+    this.creatures = [];
+    this.detritus = [];
+    this.vents = [];
+    this.jets = [];
+    this.pulses = [];
+    this.telemetry = [];
+    this.pendingEvents = [];
+    this.tick = 0;
+    this.simTime = 0;
+    this.maxGeneration = 1;
+    this.nextCreatureId = 1;
+    this.nextVentId = 1;
+    this.nextJetId = 1;
+
+    const archetypeSpecies = new Map<ArchetypeId, number>();
+
+    const builder: ScenarioWorldBuilder = {
+      addVent: (x, y, strength = 1.0, radius = 48) => {
+        this.addVent(x, y, strength, radius);
+      },
+      addJet: (x, y, angle, strength = 1.0, radius = 56) => {
+        this.addJet(x, y, angle, strength, radius);
+      },
+      drawRockLine: (x0, y0, x1, y1, radius) => {
+        const dist = Math.hypot(x1 - x0, y1 - y0);
+        const steps = Math.max(1, Math.ceil(dist / (radius * 0.45)));
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps;
+          this.fluid.setSolidDisk(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, radius, true);
+        }
+      },
+      drawRockDisk: (x, y, radius) => {
+        this.fluid.setSolidDisk(x, y, radius, true);
+      },
+      seedNutrientBloom: (x, y, amount, radius) => {
+        this.fluid.addNutrient(x, y, amount, radius);
+        this.spawnDetritusCluster(x, y, 8, radius * 0.65, 162, 11);
+      },
+      spawnArchetype: (archetype, x, y, count, spread) => {
+        for (let i = 0; i < count; i++) {
+          let sx = x;
+          let sy = y;
+          for (let attempt = 0; attempt < 24; attempt++) {
+            const ang = this.rng.range(0, Math.PI * 2);
+            const r = Math.sqrt(this.rng.next()) * spread;
+            const cx = clamp(x + Math.cos(ang) * r, 36, WORLD_WIDTH - 36);
+            const cy = clamp(y + Math.sin(ang) * r, 36, WORLD_HEIGHT - 36);
+            if (!this.fluid.isSolidWorld(cx, cy)) {
+              sx = cx;
+              sy = cy;
+              break;
+            }
+          }
+          if (this.fluid.isSolidWorld(sx, sy)) continue;
+
+          const existingSpeciesId = archetypeSpecies.get(archetype);
+          if (existingSpeciesId === undefined) {
+            const g = createArchetypeGenome(archetype, this.rng);
+            const clade = this.taxonomy.registerFounder(g, 0, 1, null);
+            archetypeSpecies.set(archetype, clade.id);
+            const c = this.createCreatureObject(g, sx, sy, clade.id, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.55, 0.85);
+            this.creatures.push(c);
+          } else {
+            const clade = this.taxonomy.clades.get(existingSpeciesId)!;
+            const variant = mutateGenome(clade.founderGenome, 0.08, this.rng);
+            this.taxonomy.recordBirthInExisting(existingSpeciesId);
+            const c = this.createCreatureObject(variant, sx, sy, existingSpeciesId, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.55, 0.85);
+            this.creatures.push(c);
+          }
+        }
+      },
+    };
+
+    scenario.setup(builder);
+
+    // Pre-warm fluid, vents, jets & shoreline biofilm slightly so frame 1 already looks alive
+    for (let w = 0; w < 18; w++) {
+      this.stepVents(FIXED_DT);
+      this.stepJets(FIXED_DT);
+      const dLight = this.getDiurnalLight();
+      this.fluid.step(
+        FIXED_DT,
+        this.config.viscosity,
+        this.config.vorticity,
+        this.config.ambientTemp,
+        this.config.currentProfile,
+        this.config.sunlight * this.config.westSunlightMultiplier * dLight,
+        this.config.sunlight * this.config.eastSunlightMultiplier * dLight,
+        this.config.nutrientRegen,
+        this.simTime
+      );
+      this.simTime += FIXED_DT;
+    }
+
+    this.taxonomy.addNote(0, 1, 'milestone', `Experiment "${scenario.name}" initialized with ${this.creatures.length} organisms`);
+    this.recordTelemetry();
+  }
+
+  addJet(x: number, y: number, angle: number, strength = 1.0, radius = 56): CurrentJet {
+    const cx = clamp(x, 36, WORLD_WIDTH - 36);
+    const cy = clamp(y, 36, WORLD_HEIGHT - 36);
+    this.fluid.setSolidDisk(cx, cy, 16, false);
+    const jet: CurrentJet = {
+      id: this.nextJetId++,
+      x: cx,
+      y: cy,
+      angle,
+      strength: clamp(strength, 0.35, 2.2),
+      radius: clamp(radius, 34, 96),
+    };
+    this.jets.push(jet);
+    return jet;
+  }
+
+  removeJetNear(x: number, y: number, maxDist = 40): boolean {
+    let bestIdx = -1;
+    let bestD = maxDist;
+    for (let i = 0; i < this.jets.length; i++) {
+      const d = Math.hypot(this.jets[i].x - x, this.jets[i].y - y);
+      if (d < bestD) {
+        bestD = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      this.jets.splice(bestIdx, 1);
+      return true;
+    }
+    return false;
+  }
+
+  /** Spawn visible drifting organic detritus / phytoplankton particles advected by fluid currents. */
+  spawnDetritusCluster(
+    x: number,
+    y: number,
+    count: number,
+    spread: number,
+    hue: number,
+    energyEach = 10
+  ): void {
+    const cap = 340;
+    for (let i = 0; i < count; i++) {
+      if (this.detritus.length >= cap) {
+        this.detritus.shift();
+      }
+      const ang = this.rng.range(0, Math.PI * 2);
+      const r = Math.sqrt(this.rng.next()) * spread;
+      const dx = clamp(x + Math.cos(ang) * r, 24, WORLD_WIDTH - 24);
+      const dy = clamp(y + Math.sin(ang) * r, 24, WORLD_HEIGHT - 24);
+      if (this.fluid.isSolidWorld(dx, dy)) continue;
+      this.detritus.push({
+        x: dx,
+        y: dy,
+        vx: this.rng.gaussian(0, 8),
+        vy: this.rng.gaussian(0, 8),
+        energy: energyEach * this.rng.range(0.75, 1.3),
+        radius: this.rng.range(1.7, 3.2),
+        hue: (hue + this.rng.gaussian(0, 14) + 360) % 360,
+        age: 0,
+        maxAge: this.rng.range(24, 52),
+      });
+    }
+  }
+
+  /** Compute living World Records hall of fame so users can jump straight to standout evolved specimens. */
+  getWorldRecords(): WorldRecordEntry[] {
+    if (this.creatures.length === 0) return [];
+    let fastest = this.creatures[0];
+    let largest = this.creatures[0];
+    let oldest = this.creatures[0];
+    let prolific = this.creatures[0];
+    let hunter = this.creatures[0];
+
+    let maxSpd = -1;
+    for (const c of this.creatures) {
+      const spd = Math.hypot(c.vx, c.vy);
+      if (spd > maxSpd) {
+        maxSpd = spd;
+        fastest = c;
+      }
+      if (c.genome.bodyScale * (0.7 + c.genome.segmentCount * 0.14) >
+          largest.genome.bodyScale * (0.7 + largest.genome.segmentCount * 0.14)) {
+        largest = c;
+      }
+      if (c.age > oldest.age) oldest = c;
+      if (c.offspringCount > prolific.offspringCount) prolific = c;
+      if (c.kills > hunter.kills) hunter = c;
+    }
+
+    const records: WorldRecordEntry[] = [
+      {
+        category: 'Fastest swimmer',
+        valueLabel: `${Math.round(maxSpd)} μm/s`,
+        speciesName: this.taxonomy.getSpeciesName(fastest.speciesId),
+        creatureId: fastest.id,
+        hue: fastest.genome.hue,
+      },
+      {
+        category: 'Largest specimen',
+        valueLabel: `${largest.genome.bodyScale.toFixed(2)}× (${largest.genome.segmentCount} seg)`,
+        speciesName: this.taxonomy.getSpeciesName(largest.speciesId),
+        creatureId: largest.id,
+        hue: largest.genome.hue,
+      },
+      {
+        category: 'Oldest elder',
+        valueLabel: `${Math.round(oldest.age)}s (Gen ${oldest.generation})`,
+        speciesName: this.taxonomy.getSpeciesName(oldest.speciesId),
+        creatureId: oldest.id,
+        hue: oldest.genome.hue,
+      },
+      {
+        category: 'Most prolific',
+        valueLabel: `${prolific.offspringCount} offspring`,
+        speciesName: this.taxonomy.getSpeciesName(prolific.speciesId),
+        creatureId: prolific.id,
+        hue: prolific.genome.hue,
+      },
+    ];
+
+    if (hunter.kills > 0) {
+      records.push({
+        category: 'Apex hunter',
+        valueLabel: `${hunter.kills} prey taken`,
+        speciesName: this.taxonomy.getSpeciesName(hunter.speciesId),
+        creatureId: hunter.id,
+        hue: hunter.genome.hue,
+      });
+    }
+    return records;
+  }
+
+  /** Serialize the complete evolved biosphere (reefs, vents, jets, config, and all evolved organisms). */
+  exportSnapshot(): WorldSnapshotV1 {
+    const bytes = new Uint8Array(this.fluid.size);
+    for (let i = 0; i < this.fluid.size; i++) {
+      bytes[i] = Math.round(clamp(this.fluid.solidDensity[i], 0, 1) * 255);
+    }
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const solidDensityB64 = btoa(bin);
+
+    return {
+      version: 1,
+      savedAt: Date.now(),
+      scenarioId: this.scenarioId,
+      tick: this.tick,
+      simTime: this.simTime,
+      maxGeneration: this.maxGeneration,
+      config: { ...this.config },
+      vents: this.vents.map((v) => ({ ...v })),
+      jets: this.jets.map((j) => ({ ...j })),
+      solidDensityB64,
+      creatures: this.creatures.map((c) => ({
+        x: Math.round(c.x * 10) / 10,
+        y: Math.round(c.y * 10) / 10,
+        vx: Math.round(c.vx * 10) / 10,
+        vy: Math.round(c.vy * 10) / 10,
+        angle: Math.round(c.angle * 1000) / 1000,
+        generation: c.generation,
+        age: Math.round(c.age * 10) / 10,
+        energy: Math.round(c.energy * 10) / 10,
+        health: Math.round(c.health * 10) / 10,
+        speciesName: this.taxonomy.getSpeciesName(c.speciesId),
+        dnaCode: encodeDNA(c.genome),
+      })),
+    };
+  }
+
+  /** Restore a previously saved biosphere snapshot completely. */
+  importSnapshot(snap: WorldSnapshotV1): void {
+    if (!snap || snap.version !== 1 || !Array.isArray(snap.creatures)) {
+      throw new Error('Invalid Pelagos biosphere snapshot');
+    }
+    this.scenarioId = snap.scenarioId ?? 'tidepool-dawn';
+    this.config = { ...createDefaultConfig(), ...snap.config };
+    this.fluid.reset(this.config.ambientTemp);
+    this.taxonomy.reset();
+
+    this.creatures = [];
+    this.detritus = [];
+    this.pulses = [];
+    this.telemetry = [];
+    this.pendingEvents = [];
+    this.tick = Math.max(0, Math.round(snap.tick || 0));
+    this.simTime = Number(snap.simTime || 0);
+    this.maxGeneration = Math.max(1, Math.round(snap.maxGeneration || 1));
+    this.nextCreatureId = 1;
+    this.nextVentId = 1;
+    this.nextJetId = 1;
+
+    // Restore basalt reef density & solid boundary mask
+    if (snap.solidDensityB64) {
+      const bin = atob(snap.solidDensityB64);
+      const len = Math.min(bin.length, this.fluid.size);
+      for (let i = 0; i < len; i++) {
+        const d = bin.charCodeAt(i) / 255;
+        this.fluid.solidDensity[i] = d;
+        this.fluid.solid[i] = d >= 0.5 ? 1 : 0;
+      }
+    }
+
+    this.vents = (snap.vents ?? []).map((v) => ({
+      ...v,
+      id: this.nextVentId++,
+    }));
+    this.jets = (snap.jets ?? []).map((j) => ({
+      ...j,
+      id: this.nextJetId++,
+    }));
+
+    const speciesByName = new Map<string, number>();
+    for (const rec of snap.creatures.slice(0, MAX_CREATURES_CAP)) {
+      const genome = decodeDNA(rec.dnaCode);
+      let speciesId = speciesByName.get(rec.speciesName);
+      if (speciesId === undefined) {
+        const clade = this.taxonomy.registerFounder(genome, this.tick, rec.generation, null);
+        if (rec.speciesName) clade.name = rec.speciesName;
+        speciesId = clade.id;
+        speciesByName.set(rec.speciesName, speciesId);
+      } else {
+        this.taxonomy.recordBirthInExisting(speciesId);
+      }
+      const c = this.createCreatureObject(genome, rec.x, rec.y, speciesId, null, rec.generation);
+      c.vx = rec.vx;
+      c.vy = rec.vy;
+      c.angle = rec.angle;
+      c.age = rec.age;
+      c.energy = clamp(rec.energy, 10, c.maxEnergy);
+      c.health = clamp(rec.health, 5, c.maxHealth);
+      this.updateSegments(c);
+      this.creatures.push(c);
+    }
+
+    this.taxonomy.addNote(
+      this.tick,
+      this.maxGeneration,
+      'milestone',
+      `Restored saved biosphere (${this.creatures.length} organisms, Gen ${this.maxGeneration})`
+    );
+    this.recordTelemetry();
+  }
+
+  addVent(x: number, y: number, strength = 1.0, radius = 48): HydrothermalVent | null {
+    const cx = clamp(x, 36, WORLD_WIDTH - 36);
+    const cy = clamp(y, 36, WORLD_HEIGHT - 36);
+    // Clear small pocket if placed on rock edge
+    this.fluid.setSolidDisk(cx, cy, 18, false);
+    const vent: HydrothermalVent = {
+      id: this.nextVentId++,
+      x: cx,
+      y: cy,
+      strength: clamp(strength, 0.3, 2.2),
+      radius: clamp(radius, 28, 95),
+      temperature: 0.96,
+    };
+    this.vents.push(vent);
+    return vent;
+  }
+
+  removeVentNear(x: number, y: number, maxDist = 42): boolean {
+    let bestIdx = -1;
+    let bestD = maxDist;
+    for (let i = 0; i < this.vents.length; i++) {
+      const d = Math.hypot(this.vents[i].x - x, this.vents[i].y - y);
+      if (d < bestD) {
+        bestD = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      this.vents.splice(bestIdx, 1);
+      return true;
+    }
+    return false;
+  }
+
+  /** Spawn an arbitrary genome (e.g. from Specimen Jar, Splicer, or Spawn tool). */
+  spawnGenome(genome: Genome, x: number, y: number, noteLabel?: string): Creature | null {
+    if (this.creatures.length >= MAX_CREATURES_CAP) return null;
+    const cx = clamp(x, 30, WORLD_WIDTH - 30);
+    const cy = clamp(y, 30, WORLD_HEIGHT - 30);
+    if (this.fluid.isSolidWorld(cx, cy)) return null;
+
+    // Match to an existing living species if genetically close, otherwise found a new clade
+    let matchedId: number | null = null;
+    let bestDist = this.taxonomy.speciationThreshold;
+    for (const clade of this.taxonomy.getLivingClades()) {
+      const d = geneticDistance(genome, clade.founderGenome);
+      if (d < bestDist) {
+        bestDist = d;
+        matchedId = clade.id;
+      }
+    }
+
+    let speciesId: number;
+    if (matchedId !== null) {
+      speciesId = matchedId;
+      this.taxonomy.recordBirthInExisting(speciesId);
+    } else {
+      const clade = this.taxonomy.registerFounder(genome, this.tick, this.maxGeneration, null);
+      speciesId = clade.id;
+    }
+
+    const creature = this.createCreatureObject(cloneGenome(genome), cx, cy, speciesId, null, this.maxGeneration);
+    creature.energy = creature.maxEnergy * 0.78;
+    this.creatures.push(creature);
+    this.pushPulse(cx, cy, 42, genome.hue, 'birth');
+    this.pendingEvents.push({ type: 'birth', x: cx, y: cy, hue: genome.hue, intensity: 0.7 });
+    if (noteLabel) {
+      this.taxonomy.addNote(
+        this.tick,
+        this.maxGeneration,
+        'intervention',
+        `Introduced ${noteLabel} (${this.taxonomy.getSpeciesName(speciesId)})`,
+        speciesId
+      );
+    }
+    return creature;
+  }
+
+  /** Trigger a localized mutagenic radiation burst affecting organisms in radius. */
+  applyMutagenPulse(x: number, y: number, radius = 125): number {
+    let mutatedCount = 0;
+    for (const c of this.creatures) {
+      const d = Math.hypot(c.x - x, c.y - y);
+      if (d <= radius) {
+        const strength = (1 - d / radius) * 0.85 + 0.2;
+        c.genome = mutateGenome(c.genome, clamp(strength * 0.75, 0.25, 0.9), this.rng);
+        c.brainState = new Float32Array(c.genome.brain.hiddenCount);
+        c.segments = this.buildSegments(c.x, c.y, c.angle, c.genome);
+        c.mutagenGlow = 1.0;
+        mutatedCount++;
+
+        // Re-evaluate taxonomy if radiation caused dramatic speciation shift
+        const clade = this.taxonomy.clades.get(c.speciesId);
+        if (clade && geneticDistance(c.genome, clade.founderGenome) > this.taxonomy.speciationThreshold * 1.15) {
+          this.taxonomy.recordDeath(c.speciesId, this.tick, c.generation);
+          const nextClade = this.taxonomy.registerFounder(c.genome, this.tick, c.generation, c.speciesId);
+          c.speciesId = nextClade.id;
+        }
+      }
+    }
+    this.pushPulse(x, y, radius, 285, 'mutagen');
+    this.pendingEvents.push({ type: 'mutagen', x, y, hue: 285, intensity: clamp(0.4 + mutatedCount * 0.1, 0.4, 1) });
+    if (mutatedCount > 0) {
+      this.taxonomy.addNote(
+        this.tick,
+        this.maxGeneration,
+        'intervention',
+        `Mutagen pulse altered ${mutatedCount} organism${mutatedCount === 1 ? '' : 's'}`
+      );
+    }
+    return mutatedCount;
+  }
+
+  /** Directly clone an inspected creature nearby with subtle natural variation. */
+  cloneCreature(id: number): Creature | null {
+    const src = this.getCreatureById(id);
+    if (!src || this.creatures.length >= MAX_CREATURES_CAP) return null;
+    const ang = this.rng.range(0, Math.PI * 2);
+    const nx = clamp(src.x + Math.cos(ang) * 28, 30, WORLD_WIDTH - 30);
+    const ny = clamp(src.y + Math.sin(ang) * 28, 30, WORLD_HEIGHT - 30);
+    if (this.fluid.isSolidWorld(nx, ny)) return null;
+    this.taxonomy.recordBirthInExisting(src.speciesId);
+    const copy = this.createCreatureObject(
+      cloneGenome(src.genome),
+      nx,
+      ny,
+      src.speciesId,
+      src.id,
+      src.generation
+    );
+    copy.energy = copy.maxEnergy * 0.72;
+    this.creatures.push(copy);
+    this.pushPulse(nx, ny, 34, copy.genome.hue, 'birth');
+    return copy;
+  }
+
+  /** Directly mutate a single inspected organism. */
+  mutateCreatureById(id: number): boolean {
+    const c = this.getCreatureById(id);
+    if (!c) return false;
+    c.genome = mutateGenome(c.genome, 0.55, this.rng);
+    c.brainState = new Float32Array(c.genome.brain.hiddenCount);
+    c.segments = this.buildSegments(c.x, c.y, c.angle, c.genome);
+    c.mutagenGlow = 1.0;
+    this.pushPulse(c.x, c.y, 44, 285, 'mutagen');
+    return true;
+  }
+
+  getCreatureById(id: number): Creature | null {
+    for (let i = 0; i < this.creatures.length; i++) {
+      if (this.creatures[i].id === id) return this.creatures[i];
+    }
+    return null;
+  }
+
+  findCreatureAt(wx: number, wy: number, maxRadius = 32): Creature | null {
+    let best: Creature | null = null;
+    let bestD = maxRadius;
+    for (let i = 0; i < this.creatures.length; i++) {
+      const c = this.creatures[i];
+      const hitPad = 10 * c.genome.bodyScale;
+      const d = Math.hypot(c.x - wx, c.y - wy) - hitPad;
+      if (d < bestD) {
+        bestD = d;
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  drainEvents(): SimEvent[] {
+    if (this.pendingEvents.length === 0) return [];
+    const copy = this.pendingEvents.slice();
+    this.pendingEvents.length = 0;
+    return copy;
+  }
+
+  /** Advance the entire coupled fluid + biological + evolutionary world by one fixed tick. */
+  step(dt = FIXED_DT): void {
+    this.tick++;
+    this.simTime += dt;
+
+    // 1. Hydrothermal vent plumes & persistent current jets
+    this.stepVents(dt);
+    this.stepJets(dt);
+
+    // 2. Navier-Stokes fluid + chemical advection-diffusion
+    const dLight = this.getDiurnalLight();
+    this.fluid.step(
+      dt,
+      this.config.viscosity,
+      this.config.vorticity,
+      this.config.ambientTemp,
+      this.config.currentProfile,
+      this.config.sunlight * this.config.westSunlightMultiplier * dLight,
+      this.config.sunlight * this.config.eastSunlightMultiplier * dLight,
+      this.config.nutrientRegen,
+      this.simTime
+    );
+
+    // 2b. Advect physical drifting organic detritus / phytoplankton motes
+    this.stepDetritus(dt);
+
+    // 3. Rebuild spatial hash grid for fast perception, predation, and mating
+    this.rebuildSpatialGrid();
+
+    // 4. Step every organism: senses -> CTRNN brain -> swimming & fluid reaction -> ecology
+    const newborns: Creature[] = [];
+    const deadIndices: number[] = [];
+    const popRatio = this.creatures.length / Math.max(40, this.config.carryingCapacity);
+    // Smooth logistic density regulation keeping populations visually breathable around carryingCapacity
+    const crowding = popRatio > 0.65 ? Math.pow((popRatio - 0.65) * 2.1, 1.85) : 0;
+
+    for (let idx = 0; idx < this.creatures.length; idx++) {
+      const c = this.creatures[idx];
+      if (c.health <= 0) {
+        deadIndices.push(idx);
+        continue;
+      }
+
+      this.stepCreature(c, idx, dt, crowding, newborns);
+
+      if (c.health <= 0 || c.energy <= 0 || c.age >= c.lifespan) {
+        deadIndices.push(idx);
+      }
+    }
+
+    // 5. Process deaths & nutrient recycling (reverse order so splice/swap stays safe)
+    for (let i = deadIndices.length - 1; i >= 0; i--) {
+      const dIdx = deadIndices[i];
+      const dead = this.creatures[dIdx];
+      // Decompose biomass into dissolved fluid nutrients AND visible drifting organic detritus flakes!
+      const biomass = clamp(0.45 + dead.genome.bodyScale * 0.35 + Math.max(0, dead.energy) * 0.004, 0.4, 1.45);
+      this.fluid.addNutrient(dead.x, dead.y, biomass, 28 + dead.genome.bodyScale * 14);
+      this.spawnDetritusCluster(
+        dead.x,
+        dead.y,
+        clamp(Math.round(3 + dead.genome.bodyScale * 2.5), 3, 7),
+        18 + dead.genome.bodyScale * 10,
+        dead.genome.hue,
+        12 + dead.genome.bodyScale * 4
+      );
+      this.pushPulse(dead.x, dead.y, 24, dead.genome.hue, 'death');
+
+      const wentExtinct = this.taxonomy.recordDeath(dead.speciesId, this.tick, dead.generation);
+      if (wentExtinct) {
+        this.pendingEvents.push({
+          type: 'extinction',
+          x: dead.x,
+          y: dead.y,
+          hue: dead.genome.hue,
+          intensity: 0.7,
+        });
+      }
+
+      // Swap-remove for O(1) deletion
+      const last = this.creatures.length - 1;
+      if (dIdx !== last) {
+        this.creatures[dIdx] = this.creatures[last];
+      }
+      this.creatures.pop();
+    }
+
+    // 6. Add newborns spawned this tick
+    for (let i = 0; i < newborns.length; i++) {
+      if (this.creatures.length < MAX_CREATURES_CAP) {
+        this.creatures.push(newborns[i]);
+      }
+    }
+
+    // 7. Gentle spontaneous spore rescue if ecosystem collapses near zero while resources exist
+    if (this.creatures.length < 5 && this.tick % 90 === 0 && (this.config.sunlight > 0.1 || this.vents.length > 0)) {
+      this.seedPioneerSpore();
+    }
+
+    // 8. Decay transient visual pulses
+    for (let i = this.pulses.length - 1; i >= 0; i--) {
+      const p = this.pulses[i];
+      p.radius += (p.maxRadius - p.radius) * Math.min(1, dt * 4.5) + dt * 16;
+      p.alpha -= dt * (p.kind === 'speciation' ? 0.55 : 0.95);
+      if (p.alpha <= 0.01) {
+        this.pulses.splice(i, 1);
+      }
+    }
+
+    // 9. Periodic telemetry snapshot (every 30 ticks = 1 simulated second)
+    if (this.tick % 30 === 0) {
+      this.recordTelemetry();
+    }
+  }
+
+  private stepVents(dt: number): void {
+    const intensity = this.config.ventIntensity;
+    if (intensity <= 0.01 || this.vents.length === 0) return;
+
+    for (let i = 0; i < this.vents.length; i++) {
+      const vent = this.vents[i];
+      const pulse = 0.82 + 0.18 * Math.sin(this.simTime * 1.4 + vent.id * 2.1);
+      const eff = vent.strength * intensity * pulse;
+
+      // Heat fluid around chimney
+      this.fluid.addHeat(vent.x, vent.y, vent.temperature, clamp(0.45 * eff * dt * 10, 0, 0.85), vent.radius);
+
+      // Rising convective mineral jet with slight organic sway
+      const swayX = Math.sin(this.simTime * 0.9 + vent.id * 1.7) * 18 * eff;
+      this.fluid.addVelocityImpulse(vent.x, vent.y, swayX * dt * 12, -55 * eff * dt * 12, vent.radius * 0.72);
+
+      // Chemosynthetic mineral nutrient plume + occasional visible mineral flake
+      this.fluid.addNutrient(vent.x, vent.y - 6, 0.34 * eff * dt, vent.radius * 0.88);
+      if (this.tick % 16 === (vent.id % 16) && this.detritus.length < 300) {
+        this.spawnDetritusCluster(vent.x, vent.y - 12, 1, 16, 42, 10);
+      }
+    }
+  }
+
+  private stepJets(dt: number): void {
+    for (let i = 0; i < this.jets.length; i++) {
+      const j = this.jets[i];
+      const cosJ = Math.cos(j.angle);
+      const sinJ = Math.sin(j.angle);
+      const power = 92 * j.strength * dt * 11;
+      this.fluid.addVelocityImpulse(j.x, j.y, cosJ * power, sinJ * power, j.radius);
+    }
+  }
+
+  private stepDetritus(dt: number): void {
+    const dList = this.detritus;
+    for (let i = dList.length - 1; i >= 0; i--) {
+      const m = dList[i];
+      m.age += dt;
+      if (m.age >= m.maxAge || m.energy <= 0.1) {
+        // Remaining aged detritus dissolves back into the fluid nutrient field
+        if (m.energy > 0.1) {
+          this.fluid.addNutrient(m.x, m.y, m.energy * 0.025, 22);
+        }
+        const last = dList.length - 1;
+        if (i !== last) dList[i] = dList[last];
+        dList.pop();
+        continue;
+      }
+
+      this.fluid.sampleVelocity(m.x, m.y, this.tmpVel);
+      m.vx += (this.tmpVel.x - m.vx) * Math.min(1, dt * 4.2);
+      m.vy += (this.tmpVel.y + 4.5 - m.vy) * Math.min(1, dt * 4.2); // gentle marine-snow gravity settle
+      const nx = clamp(m.x + m.vx * dt, 18, WORLD_WIDTH - 18);
+      const ny = clamp(m.y + m.vy * dt, 18, WORLD_HEIGHT - 18);
+      if (!this.fluid.isSolidWorld(nx, ny)) {
+        m.x = nx;
+        m.y = ny;
+      } else {
+        m.vx *= -0.3;
+        m.vy *= -0.3;
+      }
+    }
+  }
+
+  private rebuildSpatialGrid(): void {
+    this.gridHead.fill(-1);
+    const n = this.creatures.length;
+    for (let i = 0; i < n; i++) {
+      const c = this.creatures[i];
+      const gx = clamp(Math.floor((c.x / WORLD_WIDTH) * GRID_COLS), 0, GRID_COLS - 1);
+      const gy = clamp(Math.floor((c.y / WORLD_HEIGHT) * GRID_ROWS), 0, GRID_ROWS - 1);
+      const cell = gy * GRID_COLS + gx;
+      this.gridNext[i] = this.gridHead[cell];
+      this.gridHead[cell] = i;
+    }
+  }
+
+  private stepCreature(
+    c: Creature,
+    idx: number,
+    dt: number,
+    crowding: number,
+    newborns: Creature[]
+  ): void {
+    const g = c.genome;
+    c.age += dt;
+    if (c.biteCooldown > 0) c.biteCooldown = Math.max(0, c.biteCooldown - dt);
+    if (c.mateCooldown > 0) c.mateCooldown = Math.max(0, c.mateCooldown - dt);
+    if (c.mutagenGlow > 0) c.mutagenGlow = Math.max(0, c.mutagenGlow - dt * 0.85);
+    if (c.damageFlash > 0) c.damageFlash = Math.max(0, c.damageFlash - dt * 2.8);
+
+    const cosA = Math.cos(c.angle);
+    const sinA = Math.sin(c.angle);
+    const rightX = -sinA;
+    const rightY = cosA;
+
+    // 1. Sample local fluid state & chemical gradients at creature head
+    this.fluid.sampleVelocity(c.x, c.y, this.tmpVel);
+    const localCurl = this.fluid.sampleCurl(c.x, c.y);
+    this.fluid.sampleScalars(c.x, c.y, this.tmpScalars);
+    this.fluid.sampleFieldGradient(this.fluid.nutrients, c.x, c.y, this.tmpGradN);
+    this.fluid.sampleFieldGradient(this.fluid.pheromoneA, c.x, c.y, this.tmpGradA);
+
+    // 2. Spatial neighbor pass: stereo photoreceptors, soft repulsion, predation, mating
+    let leftFood = 0;
+    let rightFood = 0;
+    let leftThreat = 0;
+    let rightThreat = 0;
+    let sepX = 0;
+    let sepY = 0;
+    let mateCandidate: Creature | null = null;
+
+    const sightR = g.eyeRange;
+    const sightR2 = sightR * sightR;
+    const gx = clamp(Math.floor((c.x / WORLD_WIDTH) * GRID_COLS), 0, GRID_COLS - 1);
+    const gy = clamp(Math.floor((c.y / WORLD_HEIGHT) * GRID_ROWS), 0, GRID_ROWS - 1);
+    const cellSpan = Math.min(4, Math.ceil(sightR / (WORLD_WIDTH / GRID_COLS)));
+
+    const cBodyR = 7.5 * g.bodyScale;
+    const isPredatory = g.trophic > 0.5;
+    const canReproduceReady = c.energy > g.reproEnergy * 0.78 && c.mateCooldown <= 0 && c.age > 2.2;
+
+    for (let dyCell = -cellSpan; dyCell <= cellSpan; dyCell++) {
+      const nyCell = gy + dyCell;
+      if (nyCell < 0 || nyCell >= GRID_ROWS) continue;
+      const rowOff = nyCell * GRID_COLS;
+      for (let dxCell = -cellSpan; dxCell <= cellSpan; dxCell++) {
+        const nxCell = gx + dxCell;
+        if (nxCell < 0 || nxCell >= GRID_COLS) continue;
+
+        let j = this.gridHead[rowOff + nxCell];
+        while (j !== -1) {
+          if (j !== idx) {
+            const other = this.creatures[j];
+            if (other.health > 0) {
+              const dx = other.x - c.x;
+              const dy = other.y - c.y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < sightR2 && d2 > 0.001) {
+                const dist = Math.sqrt(d2);
+                const invD = 1 / dist;
+                const dirX = dx * invD;
+                const dirY = dy * invD;
+
+                // Soft contact separation
+                const minDist = cBodyR + 7.5 * other.genome.bodyScale;
+                if (dist < minDist) {
+                  const push = (minDist - dist) / minDist;
+                  sepX -= dirX * push * 58;
+                  sepY -= dirY * push * 58;
+                }
+
+                // Stereo vision angle relative to heading
+                const forwardDot = dirX * cosA + dirY * sinA;
+                const sideDot = dirX * rightX + dirY * rightY;
+                const relAngle = Math.atan2(sideDot, forwardDot);
+
+                if (Math.abs(relAngle) <= g.eyeFov) {
+                  const proximity = (1 - dist / sightR) ** 1.25;
+                  const sameSpecies = other.speciesId === c.speciesId;
+                  const preySuitability =
+                    !sameSpecies &&
+                    isPredatory &&
+                    (g.trophic - other.genome.trophic > 0.14 || g.bodyScale > other.genome.bodyScale * 1.15);
+                  const threatLevel =
+                    !sameSpecies &&
+                    other.genome.trophic > 0.56 &&
+                    (other.genome.trophic - g.trophic > 0.12 || other.genome.bodyScale > g.bodyScale * 1.05);
+
+                  if (preySuitability) {
+                    if (relAngle < 0) leftFood = Math.max(leftFood, proximity);
+                    else rightFood = Math.max(rightFood, proximity);
+                  } else if (threatLevel) {
+                    if (relAngle < 0) leftThreat = Math.max(leftThreat, proximity);
+                    else rightThreat = Math.max(rightThreat, proximity);
+                  }
+                }
+
+                // Predation contact check
+                if (
+                  isPredatory &&
+                  c.biteCooldown <= 0 &&
+                  dist < minDist + 7.0 &&
+                  forwardDot > 0.35 &&
+                  other.speciesId !== c.speciesId &&
+                  (g.trophic > other.genome.trophic + 0.1 || g.bodyScale > other.genome.bodyScale * 1.12)
+                ) {
+                  this.executeBite(c, other);
+                }
+
+                // Sexual recombination check (same/close species)
+                if (
+                  canReproduceReady &&
+                  mateCandidate === null &&
+                  dist < minDist + 14 &&
+                  other.energy > other.genome.reproEnergy * 0.68 &&
+                  other.mateCooldown <= 0 &&
+                  other.age > 2.2 &&
+                  (other.speciesId === c.speciesId || geneticDistance(g, other.genome) < 0.48)
+                ) {
+                  mateCandidate = other;
+                }
+              }
+            }
+          }
+          j = this.gridNext[j];
+        }
+      }
+    }
+
+    c.visionLeftFood = leftFood;
+    c.visionRightFood = rightFood;
+    c.visionLeftThreat = leftThreat;
+    c.visionRightThreat = rightThreat;
+    c.localTemp = this.tmpScalars.temp;
+    c.localNutrient = this.tmpScalars.nutrients;
+    c.localFluidRelX = (this.tmpVel.x - c.vx) * cosA + (this.tmpVel.y - c.vy) * sinA;
+    c.localFluidRelY = -(this.tmpVel.x - c.vx) * sinA + (this.tmpVel.y - c.vy) * cosA;
+
+    // 3. Populate 12 normalized sensory channels for the CTRNN brain
+    const inp = c.lastInputs;
+    // Lateral chemical gradients projected onto right-hand axis (+ = richer on right, - = richer on left)
+    const gradNRight = (this.tmpGradN.x * rightX + this.tmpGradN.y * rightY) * 28 * g.chemoGain;
+    const gradARight = (this.tmpGradA.x * rightX + this.tmpGradA.y * rightY) * 26 * g.chemoGain;
+    const tempDiff = this.tmpScalars.temp - g.preferredTemp;
+    const thermalComfort = 1 - clamp(Math.abs(tempDiff) / Math.max(0.1, g.tempTolerance), 0, 2);
+
+    inp[0] = clamp(leftFood, 0, 1);
+    inp[1] = clamp(rightFood, 0, 1);
+    inp[2] = clamp(leftThreat, 0, 1);
+    inp[3] = clamp(rightThreat, 0, 1);
+    inp[4] = clamp(this.tmpScalars.nutrients * 0.85, 0, 1.5);
+    inp[5] = Math.tanh(gradNRight);
+    inp[6] = Math.tanh(gradARight);
+    inp[7] = clamp(this.tmpScalars.pheromoneB * 1.4, 0, 1.5);
+    inp[8] = Math.tanh(localCurl * 0.45);
+    inp[9] = clamp(thermalComfort, -1, 1);
+    inp[10] = clamp((c.energy / c.maxEnergy) * 2 - 1, -1, 1);
+    inp[11] = Math.sin(c.phase);
+
+    // 4. Step CTRNN neural network
+    stepBrain(g.brain, c.brainState, inp, c.lastOutputs, dt);
+
+    const out = c.lastOutputs;
+    const thrustDrive = clamp((out[0] + 0.6) * 0.72, 0.08, 1.15);
+    const turnDrive = clamp(out[1], -1, 1);
+    const burstDrive = out[2] > 0.25 ? clamp((out[2] - 0.25) / 0.75, 0, 1) : 0;
+    const flashDrive = clamp((out[3] + 0.15) * 0.88, 0, 1);
+    const secreteDrive = out[4];
+
+    c.swimDrive = thrustDrive + burstDrive * 0.65;
+    c.turnDrive = turnDrive;
+    c.biolumFlash = c.biolumFlash * 0.84 + flashDrive * g.photophore * 0.16;
+
+    // Advance CPG oscillator phase
+    c.phase += dt * g.cpgFreq * (0.72 + 0.85 * thrustDrive + 0.85 * burstDrive) * Math.PI * 2;
+    if (c.phase > Math.PI * 200) c.phase -= Math.PI * 200;
+
+    // 5. Hydrodynamics & Two-Way Fluid-Body Coupling (body-plan specialized!)
+    const plan = getBodyPlanKind(g.bodyPlan);
+    const mass = (0.65 + g.segmentCount * 0.22) * (g.bodyScale * g.bodyScale) * (1 + g.spineArmor * 0.42);
+    let propulsivePower: number;
+    if (plan === 'medusa') {
+      // Pulsing bell jet propulsion: rhythmic vortex-ring bursts!
+      const contraction = Math.max(0, Math.sin(c.phase));
+      const jetPulse = contraction * contraction * contraction;
+      propulsivePower = (22 + g.bodyScale * 26 + g.wingSpan * 18) * (1 + burstDrive * 0.75) * (0.28 + 1.55 * jetPulse);
+      if (jetPulse > 0.94 && thrustDrive > 0.45 && this.rng.chance(0.06)) {
+        this.pendingEvents.push({ type: 'medusa', x: c.x, y: c.y, hue: g.hue, intensity: 0.45 });
+      }
+    } else if (plan === 'pteropod') {
+      // Sweeping translucent pelagic wings: smooth high-efficiency glide!
+      const flap = 0.65 + 0.45 * Math.abs(Math.sin(c.phase));
+      propulsivePower = (30 + g.wingSpan * 48 + g.flagellumLength * 22 + g.ciliaDensity * 18) * (1 + burstDrive * 0.82) * flap;
+    } else {
+      propulsivePower =
+        (28 + g.flagellumLength * 52 + g.ciliaDensity * 22) *
+        (1 + burstDrive * 0.92) *
+        (0.75 + 0.25 * Math.abs(Math.sin(c.phase)));
+    }
+    const armorDrag = 1 + g.spineArmor * 0.55;
+    const thrustAccel = (thrustDrive * propulsivePower) / (mass * armorDrag);
+
+    // Steering torque (cilia & nimble compact bodies turn much sharper)
+    const turnAgility = (2.1 + g.ciliaDensity * 2.9) / (0.65 + g.bodyScale * 0.45);
+    c.angularVel += (turnDrive * turnAgility * 6.5 + localCurl * 0.42) * dt;
+    c.angularVel *= Math.exp(-5.4 * dt);
+    c.angle = wrapAngle(c.angle + c.angularVel * dt);
+
+    const newCos = Math.cos(c.angle);
+    const newSin = Math.sin(c.angle);
+
+    // Apply thrust + soft neighbor separation + obstacle avoidance steering
+    this.fluid.sampleObstacleRepulsion(c.x, c.y, this.tmpRepulse);
+    const repMag = Math.hypot(this.tmpRepulse.x, this.tmpRepulse.y);
+    if (repMag > 0.002) {
+      const repForce = Math.min(220, repMag * 950);
+      const rx = this.tmpRepulse.x / repMag;
+      const ry = this.tmpRepulse.y / repMag;
+      c.vx += rx * repForce * dt;
+      c.vy += ry * repForce * dt;
+      // Gently steer heading away from reef rock face
+      const cross = newCos * ry - newSin * rx;
+      c.angle = wrapAngle(c.angle + cross * 2.4 * dt);
+    }
+
+    // Smooth open-water tank perimeter steering (prevents organisms from crowding against glass margins)
+    const wallMargin = 74;
+    let wallPushX = 0;
+    let wallPushY = 0;
+    if (c.x < wallMargin) wallPushX = (wallMargin - c.x) / wallMargin;
+    else if (c.x > WORLD_WIDTH - wallMargin) wallPushX = -((c.x - (WORLD_WIDTH - wallMargin)) / wallMargin);
+    if (c.y < wallMargin) wallPushY = (wallMargin - c.y) / wallMargin;
+    else if (c.y > WORLD_HEIGHT - wallMargin) wallPushY = -((c.y - (WORLD_HEIGHT - wallMargin)) / wallMargin);
+
+    if (wallPushX !== 0 || wallPushY !== 0) {
+      const wMag = Math.hypot(wallPushX, wallPushY);
+      const wxDir = wallPushX / wMag;
+      const wyDir = wallPushY / wMag;
+      c.vx += wxDir * wMag * 95 * dt;
+      c.vy += wyDir * wMag * 95 * dt;
+      const crossWall = newCos * wyDir - newSin * wxDir;
+      c.angle = wrapAngle(c.angle + crossWall * 3.1 * wMag * dt);
+    }
+
+    c.vx += (newCos * thrustAccel + sepX) * dt;
+    c.vy += (newSin * thrustAccel + sepY) * dt;
+
+    // Anisotropic hydrodynamic drag against local Navier-Stokes fluid velocity
+    const relVx = c.vx - this.tmpVel.x;
+    const relVy = c.vy - this.tmpVel.y;
+    const vPar = relVx * newCos + relVy * newSin;
+    const vPerp = -relVx * newSin + relVy * newCos;
+    const dragPar = Math.exp(-(1.35 + g.spineArmor * 0.55) * dt);
+    const dragPerp = Math.exp(-(4.6 + g.aspectRatio * 1.4) * dt);
+    const dampedPar = vPar * dragPar;
+    const dampedPerp = vPerp * dragPerp;
+    c.vx = this.tmpVel.x + dampedPar * newCos - dampedPerp * newSin;
+    c.vy = this.tmpVel.y + dampedPar * newSin + dampedPerp * newCos;
+
+    // Clamp max velocity
+    const speed = Math.hypot(c.vx, c.vy);
+    const maxSpd = 185 + g.flagellumLength * 45;
+    if (speed > maxSpd) {
+      const s = maxSpd / speed;
+      c.vx *= s;
+      c.vy *= s;
+    }
+
+    // Inject equal-and-opposite swimming wake momentum back into the Navier-Stokes fluid!
+    const tail = c.segments[c.segments.length - 1];
+    const wakeScale = (0.12 + g.flagellumLength * 0.14) * thrustDrive * (1 + burstDrive * 0.8);
+    const lateralWhip = Math.cos(c.phase) * 10 * g.flagellumLength * thrustDrive;
+    this.fluid.addVelocityImpulse(
+      tail.x,
+      tail.y,
+      (-newCos * thrustAccel * wakeScale - newSin * lateralWhip) * dt * 2.4,
+      (-newSin * thrustAccel * wakeScale + newCos * lateralWhip) * dt * 2.4,
+      15 + g.bodyScale * 8
+    );
+
+    // Chemical pheromone secretion into fluid wake
+    if (secreteDrive > 0.28) {
+      this.fluid.addPheromoneA(tail.x, tail.y, (secreteDrive - 0.25) * 0.16 * dt * 8, 16);
+    } else if (secreteDrive < -0.45) {
+      this.fluid.addPheromoneB(tail.x, tail.y, (-secreteDrive - 0.4) * 0.12 * dt * 8, 16);
+    }
+
+    // Integrate position with solid-rock & tank-wall collision reflection
+    const prevX = c.x;
+    const prevY = c.y;
+    let nextX = c.x + c.vx * dt;
+    let nextY = c.y + c.vy * dt;
+
+    const pad = 22;
+    if (nextX < pad) {
+      nextX = pad;
+      c.vx = Math.abs(c.vx) * 0.55;
+      c.angle = wrapAngle(Math.PI - c.angle);
+    } else if (nextX > WORLD_WIDTH - pad) {
+      nextX = WORLD_WIDTH - pad;
+      c.vx = -Math.abs(c.vx) * 0.55;
+      c.angle = wrapAngle(Math.PI - c.angle);
+    }
+    if (nextY < pad) {
+      nextY = pad;
+      c.vy = Math.abs(c.vy) * 0.55;
+      c.angle = wrapAngle(-c.angle);
+    } else if (nextY > WORLD_HEIGHT - pad) {
+      nextY = WORLD_HEIGHT - pad;
+      c.vy = -Math.abs(c.vy) * 0.55;
+      c.angle = wrapAngle(-c.angle);
+    }
+
+    if (this.fluid.isSolidWorld(nextX, nextY)) {
+      // Try sliding along X or Y independently before bouncing
+      if (!this.fluid.isSolidWorld(nextX, prevY)) {
+        nextY = prevY;
+        c.vy *= -0.45;
+      } else if (!this.fluid.isSolidWorld(prevX, nextY)) {
+        nextX = prevX;
+        c.vx *= -0.45;
+      } else {
+        nextX = prevX;
+        nextY = prevY;
+        c.vx *= -0.5;
+        c.vy *= -0.5;
+        c.angle = wrapAngle(c.angle + Math.PI * 0.65);
+      }
+    }
+
+    c.x = nextX;
+    c.y = nextY;
+    c.distanceTraveled += Math.hypot(c.x - prevX, c.y - prevY);
+
+    // Record compact ribbon trail history every 3 ticks
+    if (this.tick % 3 === 0) {
+      c.trail.push({ x: c.x, y: c.y });
+      if (c.trail.length > 18) c.trail.shift();
+    }
+
+    // 6. Update articulated trailing spine kinematics
+    this.updateSegments(c);
+
+    // 7. Ecological Energetics (Photosynthesis + Grazing + Physical Detritus Feeding + Chemosynthesis)
+    const sunHere = this.getSunlightAt(c.x);
+    const photoShare = Math.pow(Math.max(0, 1 - g.trophic), 1.45);
+    const photoGain = sunHere * photoShare * (4.1 + g.bodyScale * 2.4) * dt;
+
+    // Grazing / filter-feeding dissolved nutrients + reef algae biofilm
+    const grazeAffinity = Math.max(0.08, 1 - g.trophic * 0.82) * (0.55 + g.ciliaDensity * 0.45);
+    const desiredNutrient = grazeAffinity * 0.16 * g.bodyScale * dt;
+    const taken = this.fluid.consumeNutrient(c.x, c.y, desiredNutrient);
+    let grazeGain = taken * 124;
+    c.foodConsumed += taken;
+
+    // Tactile consumption of drifting organic detritus / plankton motes!
+    if (g.trophic < 0.72 && this.detritus.length > 0) {
+      const eatR = (13 + g.bodyScale * 8 + g.tentacleCount * 2.2);
+      const eatR2 = eatR * eatR;
+      for (let di = this.detritus.length - 1; di >= 0; di--) {
+        const m = this.detritus[di];
+        const dx = m.x - c.x;
+        const dy = m.y - c.y;
+        if (dx * dx + dy * dy <= eatR2) {
+          grazeGain += m.energy * (1 - g.trophic * 0.55);
+          c.foodConsumed += m.energy * 0.015;
+          const last = this.detritus.length - 1;
+          if (di !== last) this.detritus[di] = this.detritus[last];
+          this.detritus.pop();
+          break; // eat at most one mote per tick
+        }
+      }
+    }
+
+    // Hydrothermal chemosynthesis (rewards thermophilic clades living near hot mineral vents!)
+    let chemoGain = 0;
+    if (this.tmpScalars.temp > 0.36 && g.preferredTemp > 0.36) {
+      const heatFactor = clamp((this.tmpScalars.temp - 0.32) * 1.9, 0, 1.25);
+      const tempRatio = (this.tmpScalars.temp - g.preferredTemp) / Math.max(0.16, g.tempTolerance);
+      const specFit = Math.exp(-(tempRatio * tempRatio));
+      chemoGain = heatFactor * specFit * (1 - g.trophic * 0.62) * 11.2 * dt;
+    }
+
+    // Metabolic expenditures
+    const basalCost =
+      (1.85 +
+        mass * 0.72 +
+        g.eyeRange * 0.0045 +
+        g.spineArmor * 0.52 +
+        g.brain.hiddenCount * 0.075 +
+        g.photophore * flashDrive * 0.32) *
+      (1 + crowding * 1.25);
+    const swimCost = (thrustDrive * 0.92 + burstDrive * 3.2) * (0.55 + g.bodyScale * 0.45);
+
+    // Thermal mismatch penalty
+    const thermalDelta = Math.abs(this.tmpScalars.temp - g.preferredTemp) / Math.max(0.12, g.tempTolerance);
+    const thermalPenalty = thermalDelta > 1.05 ? (thermalDelta - 1.05) * 2.2 : 0;
+
+    c.energy = clamp(c.energy + photoGain + grazeGain + chemoGain - (basalCost + swimCost + thermalPenalty) * dt, 0, c.maxEnergy);
+
+    // Slow regeneration when well-fed; health drain when thermally stressed or starving
+    if (c.energy > c.maxEnergy * 0.45 && thermalPenalty < 0.2 && c.health < c.maxHealth) {
+      c.health = Math.min(c.maxHealth, c.health + 5.0 * dt);
+    }
+    if (thermalPenalty > 1.4) {
+      c.health -= (thermalPenalty - 1.4) * 3.2 * dt;
+    }
+
+    // 8. Reproduction (sexual recombination if compatible mate is near, else mitosis/budding)
+    if (this.creatures.length + newborns.length < MAX_CREATURES_CAP && c.mateCooldown <= 0 && c.age > 2.2) {
+      if (mateCandidate !== null && c.energy > g.reproEnergy * 0.78) {
+        const child = this.reproduce(c, mateCandidate);
+        if (child) newborns.push(child);
+      } else if (c.energy >= g.reproEnergy) {
+        const child = this.reproduce(c, null);
+        if (child) newborns.push(child);
+      }
+    }
+  }
+
+  private executeBite(predator: Creature, prey: Creature): void {
+    const pg = predator.genome;
+    const tg = prey.genome;
+    predator.biteCooldown = 0.78;
+
+    const jawPower = (15 + pg.trophic * 23) * pg.bodyScale * (1 + Math.max(0, predator.lastOutputs[2]) * 0.42);
+    const medusaSting = getBodyPlanKind(tg.bodyPlan) === 'medusa' ? Math.min(0.35, tg.tentacleCount * 0.06) : 0;
+    const armorReduction = Math.max(0.28, 1 - tg.spineArmor * 0.54 - medusaSting * 0.5);
+    const damage = jawPower * armorReduction;
+
+    prey.health -= damage;
+    prey.damageFlash = 1.0;
+
+    // Spine & medusa nematocyst recoil cost for predator attacking defended prey
+    if (tg.spineArmor > 0.28 || medusaSting > 0.12) {
+      predator.energy = Math.max(1, predator.energy - (tg.spineArmor * 9.5 + medusaSting * 14));
+    }
+
+    // Realistic trophic energy assimilation from bite (+ bonus on kill)
+    let gained = damage * 0.96;
+    if (prey.health <= 0) {
+      gained += 14 + prey.energy * 0.3;
+      predator.kills++;
+    }
+    predator.energy = Math.min(predator.maxEnergy, predator.energy + gained);
+    predator.foodConsumed += gained * 0.01;
+
+    // Release alarm pheromone burst & predation shock ripple
+    this.fluid.addPheromoneB(prey.x, prey.y, 0.72, 34);
+    this.pushPulse(prey.x, prey.y, 32, 12, 'bite');
+    this.pendingEvents.push({
+      type: 'predation',
+      x: prey.x,
+      y: prey.y,
+      hue: pg.hue,
+      intensity: clamp(damage / 45, 0.25, 1),
+    });
+  }
+
+  private reproduce(parentA: Creature, parentB: Creature | null): Creature | null {
+    const gA = parentA.genome;
+    const tail = parentA.segments[parentA.segments.length - 1];
+    const spawnX = clamp(tail.x + this.rng.gaussian(0, 6), 28, WORLD_WIDTH - 28);
+    const spawnY = clamp(tail.y + this.rng.gaussian(0, 6), 28, WORLD_HEIGHT - 28);
+    if (this.fluid.isSolidWorld(spawnX, spawnY)) return null;
+
+    const baseGenome = parentB ? crossoverGenome(gA, parentB.genome, this.rng) : cloneGenome(gA);
+    const childGenome = mutateGenome(baseGenome, this.config.mutationRate, this.rng);
+
+    const nextGen = Math.max(parentA.generation, parentB?.generation ?? parentA.generation) + 1;
+    if (nextGen > this.maxGeneration) this.maxGeneration = nextGen;
+
+    const { speciesId, speciated } = this.taxonomy.classifyOffspring(
+      childGenome,
+      parentA.speciesId,
+      this.tick,
+      nextGen
+    );
+
+    const child = this.createCreatureObject(
+      childGenome,
+      spawnX,
+      spawnY,
+      speciesId,
+      parentA.id,
+      nextGen
+    );
+
+    // Conserve energy across parent(s) and offspring (predators carry longer gestation cooldown)
+    const predCooldown = gA.trophic > 0.65 ? 5.2 : 3.4;
+    if (parentB) {
+      const shareA = parentA.energy * 0.26;
+      const shareB = parentB.energy * 0.26;
+      parentA.energy -= shareA;
+      parentB.energy -= shareB;
+      child.energy = clamp(shareA + shareB, 25, child.maxEnergy);
+      parentA.mateCooldown = predCooldown;
+      parentB.mateCooldown = parentB.genome.trophic > 0.65 ? 5.2 : 3.4;
+      parentA.offspringCount++;
+      parentB.offspringCount++;
+    } else {
+      const share = parentA.energy * gA.offspringShare;
+      parentA.energy -= share;
+      child.energy = clamp(share * 0.92, 24, child.maxEnergy);
+      parentA.mateCooldown = predCooldown;
+      parentA.offspringCount++;
+    }
+
+    child.vx = parentA.vx * 0.6 + this.rng.gaussian(0, 12);
+    child.vy = parentA.vy * 0.6 + this.rng.gaussian(0, 12);
+    child.angle = wrapAngle(parentA.angle + this.rng.range(-0.6, 0.6));
+    this.updateSegments(child);
+
+    if (speciated) {
+      this.pushPulse(spawnX, spawnY, 68, childGenome.hue, 'speciation');
+      this.pendingEvents.push({
+        type: 'speciation',
+        x: spawnX,
+        y: spawnY,
+        hue: childGenome.hue,
+        intensity: 1.0,
+      });
+    } else {
+      this.pushPulse(spawnX, spawnY, 26, childGenome.hue, 'birth');
+      this.pendingEvents.push({
+        type: 'birth',
+        x: spawnX,
+        y: spawnY,
+        hue: childGenome.hue,
+        intensity: 0.45,
+      });
+    }
+
+    return child;
+  }
+
+  private createCreatureObject(
+    genome: Genome,
+    x: number,
+    y: number,
+    speciesId: number,
+    parentId: number | null,
+    generation: number
+  ): Creature {
+    const angle = this.rng.range(-Math.PI, Math.PI);
+    const maxEnergy = Math.max(genome.reproEnergy * 1.28, 120 + genome.bodyScale * 65);
+    const maxHealth = 52 + genome.bodyScale * 38 + genome.spineArmor * 26;
+    const lifespan = 110 + genome.bodyScale * 68 + this.rng.range(-15, 25);
+
+    return {
+      id: this.nextCreatureId++,
+      speciesId,
+      parentId,
+      generation,
+      birthTick: this.tick,
+      age: 0,
+      lifespan,
+      x,
+      y,
+      vx: Math.cos(angle) * 14,
+      vy: Math.sin(angle) * 14,
+      angle,
+      angularVel: 0,
+      segments: this.buildSegments(x, y, angle, genome),
+      trail: [{ x, y }],
+      phase: this.rng.range(0, Math.PI * 2),
+      swimDrive: 0.4,
+      turnDrive: 0,
+      energy: maxEnergy * 0.62,
+      maxEnergy,
+      health: maxHealth,
+      maxHealth,
+      biolumFlash: 0.2 * genome.photophore,
+      biteCooldown: 0,
+      mateCooldown: 2.0,
+      mutagenGlow: 0,
+      damageFlash: 0,
+      brainState: new Float32Array(genome.brain.hiddenCount),
+      lastInputs: new Float32Array(BRAIN_INPUTS),
+      lastOutputs: new Float32Array(BRAIN_OUTPUTS),
+      visionLeftFood: 0,
+      visionRightFood: 0,
+      visionLeftThreat: 0,
+      visionRightThreat: 0,
+      localTemp: this.config.ambientTemp,
+      localNutrient: 0.4,
+      localFluidRelX: 0,
+      localFluidRelY: 0,
+      offspringCount: 0,
+      kills: 0,
+      foodConsumed: 0,
+      distanceTraveled: 0,
+      genome,
+    };
+  }
+
+  private buildSegments(x: number, y: number, angle: number, g: Genome): BodySegment[] {
+    const count = g.segmentCount;
+    const baseRadius = 5.4 * g.bodyScale * Math.sqrt(g.aspectRatio);
+    const spacing = 5.2 * g.bodyScale / Math.sqrt(g.aspectRatio);
+    const segs: BodySegment[] = [];
+    const backX = -Math.cos(angle);
+    const backY = -Math.sin(angle);
+
+    for (let i = 0; i < count; i++) {
+      const t = count > 1 ? i / (count - 1) : 0;
+      // Head slightly narrower than mid-thorax, tapering organically toward tail
+      const profile = i === 0 ? 0.92 : 1.04 - t * (1 - g.taper);
+      segs.push({
+        x: x + backX * spacing * i,
+        y: y + backY * spacing * i,
+        angle,
+        radius: Math.max(2.1, baseRadius * profile),
+      });
+    }
+    return segs;
+  }
+
+  private updateSegments(c: Creature): void {
+    const g = c.genome;
+    const segs = c.segments;
+    const spacing = (5.2 * g.bodyScale) / Math.sqrt(g.aspectRatio);
+
+    segs[0].x = c.x;
+    segs[0].y = c.y;
+    segs[0].angle = c.angle;
+
+    for (let i = 1; i < segs.length; i++) {
+      const prev = segs[i - 1];
+      const cur = segs[i];
+      const dx = cur.x - prev.x;
+      const dy = cur.y - prev.y;
+      const targetAngle = Math.atan2(-dy, -dx);
+
+      // Traveling swimming wave + steering curvature along articulated spine
+      const waveAmp = (0.14 + 0.24 * c.swimDrive) * (0.4 + 0.6 * (i / segs.length));
+      const wave = Math.sin(c.phase - i * 0.92) * waveAmp - c.turnDrive * 0.14;
+      const desiredBack = wrapAngle(prev.angle + Math.PI + wave);
+
+      // Blend physical trailing follow with muscular spine curvature
+      const followBack = Math.atan2(dy, dx);
+      const diff = wrapAngle(desiredBack - followBack);
+      const segBack = wrapAngle(followBack + diff * 0.34);
+
+      cur.x = prev.x + Math.cos(segBack) * spacing;
+      cur.y = prev.y + Math.sin(segBack) * spacing;
+      cur.angle = wrapAngle(segBack + Math.PI);
+      // Keep finite
+      if (!Number.isFinite(targetAngle)) cur.angle = prev.angle;
+    }
+  }
+
+  private seedPioneerSpore(): void {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const x = this.rng.range(90, WORLD_WIDTH - 90);
+      const y = this.rng.range(90, WORLD_HEIGHT - 90);
+      if (this.fluid.isSolidWorld(x, y)) continue;
+      const archetype = this.config.sunlight < 0.2 ? 'thermophile' : 'grazer';
+      const g = createArchetypeGenome(archetype, this.rng);
+      this.spawnGenome(g, x, y, 'spontaneous pioneer spore');
+      break;
+    }
+  }
+
+  private pushPulse(
+    x: number,
+    y: number,
+    maxRadius: number,
+    hue: number,
+    kind: VisualPulse['kind']
+  ): void {
+    if (this.pulses.length > 48) this.pulses.shift();
+    this.pulses.push({
+      x,
+      y,
+      radius: 4,
+      maxRadius,
+      hue,
+      alpha: kind === 'speciation' ? 0.95 : 0.72,
+      kind,
+    });
+  }
+
+  private recordTelemetry(): void {
+    const n = this.creatures.length;
+    let photo = 0;
+    let omni = 0;
+    let pred = 0;
+    let sumSpeed = 0;
+    let sumSize = 0;
+    let sumArmor = 0;
+    let sumBrain = 0;
+    let sumTemp = 0;
+
+    const counts = new Map<number, number>();
+    for (let i = 0; i < n; i++) {
+      const c = this.creatures[i];
+      const guild = getTrophicGuild(c.genome.trophic);
+      if (guild === 'phototroph') photo++;
+      else if (guild === 'predator') pred++;
+      else omni++;
+
+      sumSpeed += Math.hypot(c.vx, c.vy);
+      sumSize += c.genome.bodyScale;
+      sumArmor += c.genome.spineArmor;
+      sumBrain += c.genome.brain.hiddenCount;
+      sumTemp += c.genome.preferredTemp;
+
+      counts.set(c.speciesId, (counts.get(c.speciesId) ?? 0) + 1);
+    }
+
+    // Shannon diversity index H' = -sum(p_i * ln(p_i))
+    let shannon = 0;
+    if (n > 0) {
+      for (const cnt of counts.values()) {
+        const p = cnt / n;
+        if (p > 0) shannon -= p * Math.log(p);
+      }
+    }
+
+    this.telemetry.push({
+      tick: this.tick,
+      totalPop: n,
+      phototrophs: photo,
+      omnivores: omni,
+      predators: pred,
+      speciesCount: counts.size,
+      shannonDiversity: shannon,
+      meanSpeed: n > 0 ? sumSpeed / n : 0,
+      meanSize: n > 0 ? sumSize / n : 0,
+      meanArmor: n > 0 ? sumArmor / n : 0,
+      meanBrainSize: n > 0 ? sumBrain / n : 0,
+      meanTempPref: n > 0 ? sumTemp / n : 0,
+      meanNutrients: this.fluid.meanNutrients,
+    });
+
+    if (this.telemetry.length > 240) {
+      this.telemetry.shift();
+    }
+  }
+}
