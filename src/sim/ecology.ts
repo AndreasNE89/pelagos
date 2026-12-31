@@ -1,0 +1,226 @@
+import {
+  Creature,
+  EcologicalBulletin,
+  EcologyEventKind,
+  TelemetryPoint,
+} from './types';
+import { TaxonomyRegistry } from './taxonomy';
+
+const COOLDOWNS: Record<EcologyEventKind, number> = {
+  bloom: 660,
+  radiation: 720,
+  cascade: 690,
+  'extinction-wave': 750,
+  dominance: 900,
+  swarm: 600,
+};
+
+/**
+ * Macro-ecological event detector analyzing rolling telemetry, phylogenetic turnover,
+ * and emergent collective behavior to synthesize concise naturalist field bulletins.
+ */
+export class EcologyDetector {
+  private lastFired: Map<EcologyEventKind, number> = new Map();
+  private lastDominantSpeciesId: number | null = null;
+
+  reset(): void {
+    this.lastFired.clear();
+    this.lastDominantSpeciesId = null;
+  }
+
+  private isReady(kind: EcologyEventKind, tick: number): boolean {
+    const prev = this.lastFired.get(kind);
+    return prev === undefined || tick - prev >= COOLDOWNS[kind];
+  }
+
+  private fire(
+    kind: EcologyEventKind,
+    title: string,
+    detail: string,
+    tick: number,
+    generation: number,
+    hue: number,
+    speciesId?: number
+  ): EcologicalBulletin {
+    this.lastFired.set(kind, tick);
+    return { kind, title, detail, tick, generation, hue, speciesId };
+  }
+
+  /**
+   * Evaluate current world state (typically once per simulated second) and return at most
+   * one salient macro-ecological bulletin when an authentic transition occurs.
+   */
+  evaluate(
+    tick: number,
+    maxGeneration: number,
+    telemetry: readonly TelemetryPoint[],
+    taxonomy: TaxonomyRegistry,
+    creatures: readonly Creature[]
+  ): EcologicalBulletin | null {
+    if (tick < 150 || telemetry.length < 2) return null;
+
+    const latest = telemetry[telemetry.length - 1];
+    const lookbackIdx = Math.max(0, telemetry.length - 11); // ~300 ticks (~10s) window
+    const prev = telemetry[lookbackIdx];
+
+    // 1. Adaptive radiation: burst of genuine speciation branches
+    if (tick >= 240 && this.isReady('radiation', tick)) {
+      let recentDaughters = 0;
+      let latestDaughterHue = 45;
+      let latestDaughterId: number | undefined;
+      for (const clade of taxonomy.clades.values()) {
+        if (clade.parentId !== null && tick - clade.bornTick <= 450) {
+          recentDaughters++;
+          latestDaughterHue = clade.hue;
+          latestDaughterId = clade.id;
+        }
+      }
+      if (recentDaughters >= 3 && latest.speciesCount >= 5) {
+        return this.fire(
+          'radiation',
+          'Adaptive radiation',
+          `${recentDaughters} new clades branched across ${latest.speciesCount} living species`,
+          tick,
+          maxGeneration,
+          latestDaughterHue,
+          latestDaughterId
+        );
+      }
+    }
+
+    // 2. Mass extinction / ecological bottleneck
+    if (this.isReady('extinction-wave', tick)) {
+      let recentMajorExtinctions = 0;
+      for (const clade of taxonomy.clades.values()) {
+        if (
+          clade.extinctTick !== null &&
+          tick - clade.extinctTick <= 450 &&
+          clade.peakPopulation >= 3
+        ) {
+          recentMajorExtinctions++;
+        }
+      }
+      const sharpCrash =
+        prev.totalPop >= 50 && latest.totalPop <= prev.totalPop * 0.56;
+      if (recentMajorExtinctions >= 3 || sharpCrash) {
+        const detail =
+          recentMajorExtinctions >= 3
+            ? `${recentMajorExtinctions} established lineages vanished in a rapid turnover wave`
+            : `Population contracted from ${prev.totalPop} to ${latest.totalPop} organisms`;
+        return this.fire(
+          'extinction-wave',
+          'Ecological bottleneck',
+          detail,
+          tick,
+          maxGeneration,
+          12
+        );
+      }
+    }
+
+    // 3. Trophic cascade (predator-prey swing)
+    if (telemetry.length >= 8 && this.isReady('cascade', tick)) {
+      const predDelta = latest.predators - prev.predators;
+      const grazerDelta = latest.phototrophs - prev.phototrophs;
+      if (predDelta >= 6 && latest.predators >= prev.predators * 1.45 && grazerDelta <= -12) {
+        return this.fire(
+          'cascade',
+          'Trophic cascade',
+          `Predator surge (${prev.predators}→${latest.predators}) compressed phototrophs to ${latest.phototrophs}`,
+          tick,
+          maxGeneration,
+          8
+        );
+      }
+      if (predDelta <= -6 && prev.predators >= 10 && grazerDelta >= 16) {
+        return this.fire(
+          'cascade',
+          'Trophic rebound',
+          `Predator decline released phototrophs (${prev.phototrophs}→${latest.phototrophs})`,
+          tick,
+          maxGeneration,
+          164
+        );
+      }
+    }
+
+    // 4. Phytoplankton / phototroph bloom
+    if (telemetry.length >= 6 && this.isReady('bloom', tick)) {
+      const grazerRise = latest.phototrophs - prev.phototrophs;
+      if (
+        grazerRise >= 16 &&
+        latest.phototrophs >= prev.phototrophs * 1.42 &&
+        latest.meanNutrients >= 0.28
+      ) {
+        return this.fire(
+          'bloom',
+          'Pelagic bloom',
+          `Phototroph wave expanded ${prev.phototrophs}→${latest.phototrophs} amid rich nutrients`,
+          tick,
+          maxGeneration,
+          166
+        );
+      }
+    }
+
+    // 5. Clade ecological dominance
+    if (tick >= 360 && latest.totalPop >= 35 && this.isReady('dominance', tick)) {
+      const living = taxonomy.getLivingClades();
+      if (living.length >= 2) {
+        const leader = living[0];
+        const share = leader.livingCount / latest.totalPop;
+        if (share >= 0.48 && leader.id !== this.lastDominantSpeciesId) {
+          this.lastDominantSpeciesId = leader.id;
+          return this.fire(
+            'dominance',
+            'Clade ascendancy',
+            `${leader.name} now comprises ${Math.round(share * 100)}% of the tank (${leader.livingCount} living)`,
+            tick,
+            maxGeneration,
+            leader.hue,
+            leader.id
+          );
+        }
+      }
+    }
+
+    // 6. Collective bioluminescent swarm / schooling alignment peak
+    if (creatures.length >= 16 && this.isReady('swarm', tick)) {
+      let courting = 0;
+      let drafting = 0;
+      let hueSum = 0;
+      for (let i = 0; i < creatures.length; i++) {
+        const c = creatures[i];
+        if (c.courtshipTargetId !== null) {
+          courting++;
+          hueSum += c.genome.hue;
+        }
+        if (c.draftingFactor > 0.35) {
+          drafting++;
+        }
+      }
+      if (courting >= 6) {
+        return this.fire(
+          'swarm',
+          'Bioluminescent courtship wave',
+          `${courting} mature organisms locked in synchronized luminous displays`,
+          tick,
+          maxGeneration,
+          hueSum / courting
+        );
+      }
+      if (drafting >= 10) {
+        return this.fire(
+          'swarm',
+          'Hydrodynamic schooling',
+          `${drafting} organisms riding coordinated conspecific slipstreams`,
+          tick,
+          maxGeneration,
+          196
+        );
+      }
+    }
+
+    return null;
+  }
+}

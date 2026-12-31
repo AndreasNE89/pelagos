@@ -7,12 +7,12 @@ A real-time fluid-coupled artificial life and evolutionary darkfield microscope.
 ## What Is Simulated
 
 - **2D Navier-Stokes Fluid Dynamics & Reef Biofilm (`src/sim/fluid.ts`)**: Incompressible Eulerian velocity solver with semi-Lagrangian advection, vorticity confinement, Gauss-Seidel pressure projection, Boussinesq hydrothermal buoyancy, paintable smooth-contour basalt reefs with living shoreline algae biofilm, and four coupled scalar fields (nutrients, attractant/alarm pheromones, temperature).
-- **Three Continuous Marine Body Plans & Biomechanics (`src/sim/world.ts`, `src/render/portrait.ts`)**: Heritable continuous morphogens blend across segmented polychaetes, sweeping winged sea-angels (pteropods), and jet-pulsing jellyfish medusae with trailing stinging tentacles — all coupled two-way with the fluid field and feeding on dissolved nutrients, shoreline biofilm, and physical drifting organic detritus flakes.
-- **Continuous-Time Recurrent Neural Networks (`src/sim/brain.ts`)**: Each organism runs a 12-sensor, 6–10 recurrent hidden neuron, 5-motor CTRNN driving propulsion, steering, burst lunges, bioluminescent photophores, and chemical glands.
-- **Open-Ended Evolution, Speciation & Genome Sculptor (`src/sim/genome.ts`, `src/sim/taxonomy.ts`, `src/ui/genomeLab.ts`)**: Sexual recombination and asexual mitosis, morphological and structural neural mutations, continuous speciation with morphology-grounded Latin binomials, live phylogenetic cladogram, interactive 60 FPS Genome Sculptor, Specimen Jar with two-parent Genetic Splicer, portable `PLG1:` DNA codes, living World Records, and full `.json` biosphere export/import.
-- **Seven Handcrafted Wet-Lab Scenarios (`src/sim/scenarios.ts`)**: *Tidepool Dawn*, *Medusa Drift*, *Darwin's Labyrinth*, *Allopatric Divide*, *Abyssal Vents*, *Predator Crucible*, and *Vortex Reef*.
-- **WebGL2 Optical Microscopy & Plate Capture (`src/render/webglFluid.ts`, `src/render/plateCapture.ts`)**: Four real-time optical imaging modes (*Darkfield*, *Fluorescence*, *Flow*, *Thermal*), optional bioluminescent motion trails, and one-click darkfield monograph PNG plate export.
-- **Procedural Hydrophone Audio (`src/audio/hydrophone.ts`)**: Web Audio synthesis with a 4-tap Feedback Delay Network abyssal reverb, live dock oscilloscope, fluid ambience, mitosis/speciation harmonics, medusa jet pulses, and specimen neural sonification.
+- **Three Continuous Marine Body Plans & Biomechanics (`src/sim/world.ts`, `src/render/portrait.ts`)**: Heritable continuous morphogens blend across segmented polychaetes, sweeping winged sea-angels (pteropods), and jet-pulsing jellyfish medusae with trailing stinging tentacles and oriented vortex-ring wakes — all coupled two-way with the fluid field, forming conspecific schools with slipstream drafting and bioluminescent courtship displays while feeding on dissolved nutrients, shoreline biofilm, and physical drifting organic detritus flakes.
+- **Continuous-Time Recurrent Neural Networks (`src/sim/brain.ts`)**: Each organism runs a 12-sensor, 6–10 recurrent hidden neuron, 5-motor CTRNN driving propulsion, steering, burst lunges, bioluminescent photophores, and chemical glands, with live ethology readouts in the Specimen Inspector.
+- **Open-Ended Evolution, Speciation, Fossil Museum & Ecology (`src/sim/genome.ts`, `src/sim/taxonomy.ts`, `src/sim/ecology.ts`, `src/ui/genomeLab.ts`)**: Sexual recombination and asexual mitosis, morphological and structural neural mutations, continuous speciation with morphology-grounded Latin binomials, live phylogenetic cladogram with interactive Fossil Record Monograph and DNA revival, macro-ecological event detector (blooms, radiations, trophic cascades, bottlenecks), interactive 60 FPS Genome Sculptor, Specimen Jar with two-parent Genetic Splicer, portable `PLG1:` DNA codes, living World Records, and full `.json` biosphere export/import.
+- **Nine Handcrafted Wet-Lab Scenarios (`src/sim/scenarios.ts`)**: *Tidepool Dawn*, *Medusa Drift*, *Darwin's Labyrinth*, *Allopatric Divide*, *Abyssal Vents*, *Predator Crucible*, *Vortex Reef*, *Tidal Siphon*, and *Thermal Archipelago*.
+- **WebGL2 Optical Microscopy, Plate & Video Clip Capture (`src/render/webglFluid.ts`, `src/render/plateCapture.ts`, `src/render/clipRecorder.ts`)**: Four real-time optical imaging modes (*Darkfield* with depth-stratified solar shafts, chromatic caustic dispersion, and vent shimmer; *Fluorescence*; *Flow*; *Thermal*), optional bioluminescent motion trails, one-click darkfield monograph PNG plate export, and browser-native `.webm` microscope clip recording.
+- **Spatial Procedural Hydrophone Audio (`src/audio/hydrophone.ts`)**: Web Audio synthesis with camera-relative stereo panning and zoom focus, warm hydrothermal vent simmer, 4-tap Feedback Delay Network abyssal reverb, live dock oscilloscope, fluid ambience, mitosis/courtship/speciation/ecology harmonics, medusa jet pulses, and specimen neural sonification.
 
 ## Run Locally
 
@@ -30,14 +30,15 @@ npm test
 npm run build
 ```
 
-## Shortcuts
+## Shortcuts & Gestures
 
 - `1`–`8`: Switch wet-lab tools (Inspect, Stir, Feed, Reef, Vent, Jet, Mutagen, Spawn)
-- `Space`: Pause / resume (hold + drag to pan)
-- Scroll / double-click: Zoom and focus on any organism (`0` resets view)
-- `F`: Follow inspected specimen
-- `T`: Toggle bioluminescent motion trails
-- `P`: Capture darkfield specimen plate PNG
-- `O`: Toggle Evolutionary Observatory drawer
-- `M`: Toggle Hydrophone audio
-- `R`: Restart current scenario
+- `WASD` / Arrow keys / Drag: Pan optical stage (`Space` + drag pans with any tool)
+- Scroll / `+` / `−` / Two-finger pinch: Zoom objective (`0` resets view)
+- `[` / `]`: Cycle living specimens (`F` toggles follow)
+- `Space`: Pause / resume
+- `T`: Toggle bioluminescent motion ribbons
+- `P` / `V`: Capture darkfield PNG plate / record WebM microscope clip
+- `O`: Toggle Evolutionary Observatory & Fossil Museum drawer
+- `M`: Toggle spatial Hydrophone audio
+- `R` / `?`: Restart current scenario / open Field Guide

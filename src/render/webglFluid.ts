@@ -82,6 +82,16 @@ float causticPattern(vec2 uv, vec2 vel, float t) {
   return pow(clamp(ridge, 0.0, 1.0), 3.6);
 }
 
+/** Subtle slanted epipelagic sunbeams gently bent by fluid shear and attenuated with depth. */
+float sunShafts(vec2 uv, vec2 vel, float t) {
+  float slanted = uv.x * 7.2 + uv.y * 2.1 - vel.x * 0.16;
+  float s1 = sin(slanted * 3.1 + t * 0.19) * 0.5 + 0.5;
+  float s2 = sin(slanted * 5.7 - t * 0.13 + 1.4) * 0.5 + 0.5;
+  float ray = pow(s1 * 0.62 + s2 * 0.38, 2.8);
+  float depthFalloff = exp(-uv.y * 2.15);
+  return ray * depthFalloff;
+}
+
 vec3 thermalRamp(float t) {
   t = clamp(t, 0.0, 1.0);
   vec3 c0 = vec3(0.03, 0.06, 0.14);
@@ -127,17 +137,38 @@ void main() {
   vec3 col = vec3(0.0);
 
   if (uMode == 0) {
-    // DARKFIELD OPTICAL MICROSCOPY
-    vec3 abyssDeep = vec3(0.018, 0.044, 0.072);
-    vec3 sunlitShallow = vec3(0.034, 0.095, 0.132);
-    col = mix(abyssDeep, sunlitShallow, clamp(localSun * depthShade * 0.82, 0.0, 1.0));
+    // DARKFIELD OPTICAL MICROSCOPY — depth-stratified pelagic spectrum + subtle chromatic dispersion
+    float heatWarp = smoothstep(0.46, 0.96, temp);
+    vec2 opticalUv = uv;
+    if (heatWarp > 0.01) {
+      float shimmer = sin(uv.y * 85.0 - uTime * 5.2 + uv.x * 24.0) * 0.0024 * heatWarp;
+      opticalUv += vec2(shimmer, -shimmer * 0.45);
+    }
 
-    // Subtle refracted underwater caustics modulated by sunlight and fluid flow
-    float caust = causticPattern(uv, vel, uTime);
-    col += vec3(0.06, 0.17, 0.20) * caust * (0.14 + 0.48 * clamp(localSun, 0.0, 1.3)) * depthShade;
+    vec3 abyssDeep = vec3(0.014, 0.036, 0.064);
+    vec3 mesopelagic = vec3(0.022, 0.064, 0.098);
+    vec3 sunlitShallow = vec3(0.044, 0.122, 0.156);
+    float sunAmt = clamp(localSun, 0.0, 1.35);
+    float epipelagic = clamp((1.0 - uv.y * 1.15) * sunAmt, 0.0, 1.0);
+    col = mix(abyssDeep, mesopelagic, clamp(sunAmt * depthShade * 0.65, 0.0, 1.0));
+    col = mix(col, sunlitShallow, epipelagic * epipelagic * 0.72);
+
+    // Subtle refracted depth shafts in sunlit surface water (vanish smoothly at twilight/abyss)
+    if (sunAmt > 0.06) {
+      float rays = sunShafts(opticalUv, vel, uTime);
+      col += vec3(0.055, 0.155, 0.185) * rays * sunAmt * 0.34;
+    }
+
+    // Chromatically dispersed underwater caustics (subtle R/G/B refractive split on peak filaments)
+    vec2 disp = vec2(0.0022, -0.0014) * (0.65 + clamp(speed * 0.6, 0.0, 0.9));
+    float cR = causticPattern(opticalUv + disp, vel, uTime);
+    float cG = causticPattern(opticalUv, vel, uTime);
+    float cB = causticPattern(opticalUv - disp, vel, uTime);
+    vec3 caustCol = vec3(cR * 0.085, cG * 0.175, cB * 0.215);
+    col += caustCol * (0.12 + 0.46 * sunAmt) * depthShade;
 
     // Fine mineral cloud texture inside nutrient blooms
-    float grain = fbm(uv * vec2(26.0, 15.0) - vel * 0.45 + vec2(0.0, uTime * 0.05));
+    float grain = fbm(opticalUv * vec2(26.0, 15.0) - vel * 0.45 + vec2(0.0, uTime * 0.05));
     float nutCloud = smoothstep(0.06, 1.25, nutrients) * (0.68 + 0.48 * grain);
     vec3 sporeTint = mix(vec3(0.11, 0.42, 0.38), vec3(0.68, 0.56, 0.24), smoothstep(0.65, 1.65, nutrients));
     col += sporeTint * nutCloud * 0.38;
@@ -148,12 +179,13 @@ void main() {
 
     // Hydrothermal warm shimmer glow
     float heat = smoothstep(0.38, 0.94, temp);
-    col += mix(vec3(0.38, 0.14, 0.06), vec3(0.95, 0.56, 0.24), heat) * heat * heat * 0.52;
+    col += mix(vec3(0.38, 0.14, 0.06), vec3(0.95, 0.56, 0.24), heat) * heat * heat * 0.54;
 
-    // Subtle velvety current filaments where water swirls actively
+    // Subtle velvety current filaments with faint oblique-condenser darkfield dispersion
     float eddyGlow = smoothstep(0.08, 0.9, abs(curl) * 0.5 + speed * 0.45);
-    float fil = fbm(uv * vec2(22.0, 13.0) - vel * 0.9 + vec2(uTime * 0.18, -uTime * 0.12));
-    col += vec3(0.09, 0.22, 0.28) * eddyGlow * smoothstep(0.45, 0.82, fil) * 0.22;
+    float fil = fbm(opticalUv * vec2(22.0, 13.0) - vel * 0.9 + vec2(uTime * 0.18, -uTime * 0.12));
+    vec3 shearTint = mix(vec3(0.08, 0.21, 0.28), vec3(0.16, 0.25, 0.30), smoothstep(0.25, 1.2, abs(curl)));
+    col += shearTint * eddyGlow * smoothstep(0.45, 0.82, fil) * 0.23;
   } else if (uMode == 1) {
     // FLUORESCENCE SPECTROSCOPY (vivid chemical & metabolic assay)
     col = vec3(0.015, 0.022, 0.055);
@@ -239,10 +271,11 @@ void main() {
     col *= (1.0 - ao * 0.52);
 
     col = mix(col, basaltBase, rockMask);
-    // Wet translucent mineral rim highlight + shimmering living shoreline algae biofilm!
+    // Wet translucent mineral rim highlight + shimmering living shoreline algae biofilm + subtle darkfield prism rim
     float bio = sampleSmooth(uBiofilm, uv).r;
     vec3 rimCol = mix(vec3(0.34, 0.58, 0.60), vec3(0.28, 0.84, 0.62), clamp(bio * 1.4, 0.0, 1.0));
-    col += rimCol * rim * (0.34 + 0.48 * lit + bio * 0.55);
+    vec3 prismRim = vec3(0.09 * lit, 0.04, 0.11 * (1.0 - lit));
+    col += (rimCol + prismRim) * rim * (0.34 + 0.48 * lit + bio * 0.55);
   } else {
     // Subtle drifting emerald algal fringe right off colonized sunlit rock faces
     float bio = sampleSmooth(uBiofilm, uv).r;
@@ -298,7 +331,7 @@ export class WebGLFluidRenderer {
     this.rows = rows;
     this.bufA = new Uint8Array(cols * rows * 4);
     this.bufB = new Uint8Array(cols * rows * 4);
-    this.bufBio = new Uint8Array(cols * rows * 4);
+    this.bufBio = new Uint8Array(cols * rows);
     this.initGL();
   }
 
@@ -340,7 +373,7 @@ export class WebGLFluidRenderer {
     this.vao = gl.createVertexArray();
     this.texA = this.createFieldTexture(gl);
     this.texB = this.createFieldTexture(gl);
-    this.texBio = this.createFieldTexture(gl);
+    this.texBio = this.createSingleChannelTexture(gl);
 
     this.uFieldALoc = gl.getUniformLocation(prog, 'uFieldA');
     this.uFieldBLoc = gl.getUniformLocation(prog, 'uFieldB');
@@ -387,6 +420,28 @@ export class WebGLFluidRenderer {
     return tex;
   }
 
+  private createSingleChannelTexture(gl: WebGL2RenderingContext): WebGLTexture {
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R8,
+      this.cols,
+      this.rows,
+      0,
+      gl.RED,
+      gl.UNSIGNED_BYTE,
+      null
+    );
+    return tex;
+  }
+
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
     const scale = Math.min(dpr, 2);
     const w = Math.max(1, Math.round(cssWidth * scale));
@@ -426,22 +481,27 @@ export class WebGLFluidRenderer {
     const bufBio = this.bufBio;
 
     for (let k = 0; k < size; k++) {
-      const o = k * 4;
-      bufA[o] = Math.round(clamp(n[k] / 2.2, 0, 1) * 255);
-      bufA[o + 1] = Math.round(clamp(pA[k] / 1.6, 0, 1) * 255);
-      bufA[o + 2] = Math.round(clamp(pB[k] / 1.6, 0, 1) * 255);
-      bufA[o + 3] = Math.round(clamp(temp[k], 0, 1) * 255);
+      const o = k << 2;
+      const vn = n[k] * (1 / 2.2);
+      const va = pA[k] * (1 / 1.6);
+      const vb = pB[k] * (1 / 1.6);
+      const vt = temp[k];
+      bufA[o] = vn <= 0 ? 0 : vn >= 1 ? 255 : (vn * 255 + 0.5) | 0;
+      bufA[o + 1] = va <= 0 ? 0 : va >= 1 ? 255 : (va * 255 + 0.5) | 0;
+      bufA[o + 2] = vb <= 0 ? 0 : vb >= 1 ? 255 : (vb * 255 + 0.5) | 0;
+      bufA[o + 3] = vt <= 0 ? 0 : vt >= 1 ? 255 : (vt * 255 + 0.5) | 0;
 
-      bufB[o] = Math.round(clamp(u[k] / 140 + 0.5, 0, 1) * 255);
-      bufB[o + 1] = Math.round(clamp(v[k] / 140 + 0.5, 0, 1) * 255);
-      bufB[o + 2] = Math.round(clamp(curl[k] / 4.5 + 0.5, 0, 1) * 255);
-      bufB[o + 3] = Math.round(clamp(solidDensity[k], 0, 1) * 255);
+      const vu = u[k] * (1 / 140) + 0.5;
+      const vv = v[k] * (1 / 140) + 0.5;
+      const vc = curl[k] * (1 / 4.5) + 0.5;
+      const vs = solidDensity[k];
+      bufB[o] = vu <= 0 ? 0 : vu >= 1 ? 255 : (vu * 255 + 0.5) | 0;
+      bufB[o + 1] = vv <= 0 ? 0 : vv >= 1 ? 255 : (vv * 255 + 0.5) | 0;
+      bufB[o + 2] = vc <= 0 ? 0 : vc >= 1 ? 255 : (vc * 255 + 0.5) | 0;
+      bufB[o + 3] = vs <= 0 ? 0 : vs >= 1 ? 255 : (vs * 255 + 0.5) | 0;
 
-      const bVal = Math.round(clamp(biofilm[k], 0, 1) * 255);
-      bufBio[o] = bVal;
-      bufBio[o + 1] = bVal;
-      bufBio[o + 2] = bVal;
-      bufBio[o + 3] = 255;
+      const bio = biofilm[k];
+      bufBio[k] = bio <= 0 ? 0 : bio >= 1 ? 255 : (bio * 255 + 0.5) | 0;
     }
 
     const gl = this.gl;
@@ -462,7 +522,8 @@ export class WebGLFluidRenderer {
     if (this.texBio) {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.texBio);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.cols, this.rows, gl.RGBA, gl.UNSIGNED_BYTE, bufBio);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.cols, this.rows, gl.RED, gl.UNSIGNED_BYTE, bufBio);
       gl.uniform1i(this.uBiofilmLoc, 2);
     }
 

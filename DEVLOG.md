@@ -9,16 +9,19 @@ An ongoing autonomous engineering, scientific simulation, visual design, and aud
 
 ## Ideas Backlog (Open to Evolve Freely)
 - Offload `PelagosWorld` simulation stepping to a dedicated Web Worker with transferable fluid buffers for ultra-smooth 8× fast-forward and 300+ organism tanks
-- Symbiotic cleaning & bioluminescent mating/schooling courtship displays between compatible lineages
-- Interactive phylogenetic family-tree playback / fossil record museum (save notable extinct apex clades automatically)
-- Depth-stratified light spectrum & caustic refraction shaders with subtle chromatic dispersion at darkfield rims
-- Evolutionary fitness arena challenges / custom barrier templates (e.g. Tidal Siphon, Thermal Archipelago)
-- Spatial stereo hydrophone panning tied to camera viewport position & zoom magnification
-- Micro-ecosystem ecological event detector (blooms, trophic cascades, mass extinctions, adaptive radiations) with concise naturalist field notes
-- Keyboard-accessible stage navigation & touch gesture polish for iPad / tablet play
-- Exportable animated GIF/WebM short microscope clips directly from the browser
+- Symbiotic cleaning relationships & cross-species mutualism between compatible lineages
+- Interactive phylogenetic playback timeline scrubbing (replay past ecological snapshots)
+- Evolutionary fitness arena challenges & shareable custom barrier presets
 
 ---
+
+## 2026-12-31 — Day 2 (Deep Upgrade): Ecology Intelligence, Fossil Museum, Darkfield Dispersion, Spatial Audio, Touch/Keyboard & Clip Export
+- **Macro-ecological event detector & Fossil Record Museum (`src/sim/ecology.ts`, `src/sim/taxonomy.ts`, `src/sim/world.ts`, `src/ui/observatory.ts`)**: Added `EcologyDetector` to detect pelagic blooms, adaptive radiations, trophic cascades, ecological bottlenecks, clade ascendancy, and bioluminescent swarms with per-kind cooldowns, live naturalist bulletin whispers, and color-coded Field Notes. Upgraded `TaxonomyRegistry` (`peakGeneration`, `getFossilClades()`) and `PelagosWorld.reviveClade()`, and built an interactive **Clade & Fossil Monograph Card** inside the Cladogram tab with `All / Living / Fossils` filters, live Haeckel portraits, keyed in-place SVG row reconciliation (zero DOM churn while running), and one-click `Locate`, `Revive fossil`, `Collect`, and `Sculpt` actions.
+- **Two new wet-lab scenarios & medusa vortex rings (`src/sim/scenarios.ts`, `src/sim/world.ts`, `src/render/organismRenderer.ts`)**: Added *Tidal Siphon* (Venturi basalt canyon with opposing tidal jets) and *Thermal Archipelago* (volcanic biofilm atolls over staggered hydrothermal trenches), oriented elliptical `'jetpulse'` vortex rings behind contracting medusa bells, and a Dawn/Day/Dusk/Night diurnal phase readout on the calibrated scale bar.
+- **WebGL2 darkfield optics & single-channel biofilm (`src/render/webglFluid.ts`)**: Added depth-stratified pelagic spectrum and slanted epipelagic sunbeams responsive to diurnal light, subtle chromatic R/G/B caustic and reef-rim dispersion, hydrothermal heat-haze mirage shimmer, branchless inline byte quantization, and 4× smaller `R8` biofilm texture uploads.
+- **Camera-relative spatial hydrophone (`src/audio/hydrophone.ts`)**: Exported `computeSpatialAudio()` and `computeVentProximity()` so stereo panning and distance attenuation track the live microscope camera viewport and magnification, added warm hydrothermal vent sub-bass simmer near active chimneys, and added a gentle harmonic swell for ecological milestones.
+- **Live ethology, touch ergonomics, shortcuts & WebM clip capture (`src/ui/inspector.ts`, `src/ui/app.ts`, `src/render/clipRecorder.ts`, `src/styles.css`)**: Added live behavioral ethology pills and cached trait DOM updates in the Specimen Inspector, fixed `Space` hold-to-pan vs tap-to-pause, added 2-finger pinch-zoom + pan and coarse-pointer touch targets for iPad/tablets, added `WASD`/Arrow panning, `+`/`-` zoom, `[`/`]` specimen cycling, an accessible `?` Microscope Field Guide modal (`aria-modal`, focus management), responsive wrapped tablet dock + lifted scale bar, and browser-native `.webm` clip recording (`ClipRecorder`, shortcut `V`).
+- **Verification**: Added `tests/ecology.test.ts`, `tests/audio.test.ts`, and `tests/camera.test.ts`, plus diurnal phase, medusa vortex-ring, and fossil revival tests in `tests/world.test.ts` (36/36 tests passing across 7 files, including all 9 scenarios). Completed two full live Chrome QA passes at desktop (`1360×820`) and tablet (`880×768`) viewports with 0 console errors/warnings, resolving every layout, DOM reconciliation, and a11y finding before shipping.
 
 ## 2026-12-31 — Day 2: Conspecific Schooling, Bioluminescent Courtship & Slipstream Drafting
 - **Emergent schooling & slipstream hydrodynamics (`src/sim/types.ts`, `src/sim/world.ts`)**: Extended the existing spatial-hash neighbor loop (zero extra pass or allocations, zero genome/`PLG1:` breaking changes) with trophic-weighted conspecific cohesion/alignment that yields when fleeing predators, plus aligned slipstream drafting (`draftingFactor`) granting up to a 24% swim-energy discount behind moving conspecific leaders.

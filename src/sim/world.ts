@@ -6,6 +6,7 @@ import {
   Creature,
   CurrentJet,
   DetritusMote,
+  EcologicalBulletin,
   Genome,
   HydrothermalVent,
   ScenarioDefinition,
@@ -35,6 +36,7 @@ import {
   mutateGenome,
 } from './genome';
 import { TaxonomyRegistry } from './taxonomy';
+import { EcologyDetector } from './ecology';
 
 const GRID_COLS = 32;
 const GRID_ROWS = 18;
@@ -67,6 +69,7 @@ export function createDefaultConfig(): WorldConfig {
 export class PelagosWorld {
   readonly fluid: FluidField;
   readonly taxonomy: TaxonomyRegistry;
+  readonly ecology: EcologyDetector;
 
   config: WorldConfig;
   rng: PRNG;
@@ -74,6 +77,7 @@ export class PelagosWorld {
   simTime = 0;
   maxGeneration = 1;
   scenarioId = 'tidepool-dawn';
+  latestBulletin: EcologicalBulletin | null = null;
 
   creatures: Creature[] = [];
   detritus: DetritusMote[] = [];
@@ -113,15 +117,27 @@ export class PelagosWorld {
   constructor(seed = 20261230) {
     this.fluid = new FluidField();
     this.taxonomy = new TaxonomyRegistry();
+    this.ecology = new EcologyDetector();
     this.config = createDefaultConfig();
     this.rng = new PRNG(seed);
   }
 
-  /** Effective daylight factor in [0.18, 1.0] when diurnal cycle is active. */
+  /** Effective daylight factor in [0.24, 1.0] when diurnal cycle is active. */
   getDiurnalLight(): number {
     if (!this.config.diurnalCycle) return 1.0;
     const phase = (this.tick / Math.max(200, this.config.diurnalPeriod)) * Math.PI * 2;
     return 0.62 + 0.38 * Math.cos(phase);
+  }
+
+  /** Named diurnal phase distinguishing ascending Dawn from descending Dusk. */
+  getDiurnalPhaseLabel(): 'Day' | 'Dusk' | 'Night' | 'Dawn' {
+    if (!this.config.diurnalCycle) return 'Day';
+    const period = Math.max(200, this.config.diurnalPeriod);
+    const phase = ((this.tick % period) / period) * Math.PI * 2;
+    const light = 0.62 + 0.38 * Math.cos(phase);
+    if (light >= 0.72) return 'Day';
+    if (light < 0.42) return 'Night';
+    return Math.sin(phase) >= 0 ? 'Dusk' : 'Dawn';
   }
 
   getSunlightAt(x: number): number {
@@ -137,6 +153,8 @@ export class PelagosWorld {
     this.config = { ...createDefaultConfig(), ...scenario.config };
     this.fluid.reset(this.config.ambientTemp);
     this.taxonomy.reset();
+    this.ecology.reset();
+    this.latestBulletin = null;
 
     this.creatures = [];
     this.detritus = [];
@@ -418,6 +436,8 @@ export class PelagosWorld {
     this.config = { ...createDefaultConfig(), ...snap.config };
     this.fluid.reset(this.config.ambientTemp);
     this.taxonomy.reset();
+    this.ecology.reset();
+    this.latestBulletin = null;
 
     this.creatures = [];
     this.detritus = [];
@@ -727,7 +747,7 @@ export class PelagosWorld {
       );
       this.pushPulse(dead.x, dead.y, 24, dead.genome.hue, 'death');
 
-      const wentExtinct = this.taxonomy.recordDeath(dead.speciesId, this.tick, dead.generation);
+      const wentExtinct = this.taxonomy.recordDeath(dead.speciesId, this.tick, this.maxGeneration);
       if (wentExtinct) {
         this.pendingEvents.push({
           type: 'extinction',
@@ -1150,8 +1170,15 @@ export class PelagosWorld {
       const contraction = Math.max(0, Math.sin(c.phase));
       const jetPulse = contraction * contraction * contraction;
       propulsivePower = (22 + g.bodyScale * 26 + g.wingSpan * 18) * (1 + burstDrive * 0.75) * (0.28 + 1.55 * jetPulse);
-      if (jetPulse > 0.94 && thrustDrive > 0.45 && this.rng.chance(0.06)) {
-        this.pendingEvents.push({ type: 'medusa', x: c.x, y: c.y, hue: g.hue, intensity: 0.45 });
+      if (jetPulse > 0.92 && thrustDrive > 0.4) {
+        if (this.tick % 6 === (c.id % 6)) {
+          const backX = c.x - cosA * (9 * g.bodyScale);
+          const backY = c.y - sinA * (9 * g.bodyScale);
+          this.pushPulse(backX, backY, 18 + g.bodyScale * 10, g.hue, 'jetpulse', c.angle);
+        }
+        if (this.rng.chance(0.06)) {
+          this.pendingEvents.push({ type: 'medusa', x: c.x, y: c.y, hue: g.hue, intensity: 0.45 });
+        }
       }
     } else if (plan === 'pteropod') {
       // Sweeping translucent pelagic wings: smooth high-efficiency glide!
@@ -1648,22 +1675,64 @@ export class PelagosWorld {
     }
   }
 
+  /** Revive an extinct or living clade directly from its preserved founder genome. */
+  reviveClade(cladeId: number, x: number, y: number): Creature | null {
+    const clade = this.taxonomy.clades.get(cladeId);
+    if (!clade || this.creatures.length >= MAX_CREATURES_CAP) return null;
+    const cx = clamp(x, 30, WORLD_WIDTH - 30);
+    const cy = clamp(y, 30, WORLD_HEIGHT - 30);
+    if (this.fluid.isSolidWorld(cx, cy)) return null;
+
+    const wasExtinct = clade.livingCount === 0;
+    this.taxonomy.recordBirthInExisting(clade.id, Math.max(clade.generation, this.maxGeneration));
+    const creature = this.createCreatureObject(
+      cloneGenome(clade.founderGenome),
+      cx,
+      cy,
+      clade.id,
+      null,
+      Math.max(clade.generation, this.maxGeneration)
+    );
+    creature.energy = creature.maxEnergy * 0.82;
+    this.creatures.push(creature);
+    this.pushPulse(cx, cy, 48, clade.hue, wasExtinct ? 'speciation' : 'birth');
+    this.pendingEvents.push({
+      type: wasExtinct ? 'speciation' : 'birth',
+      x: cx,
+      y: cy,
+      hue: clade.hue,
+      intensity: 0.8,
+    });
+    this.taxonomy.addNote(
+      this.tick,
+      this.maxGeneration,
+      'intervention',
+      wasExtinct
+        ? `Revived extinct fossil ${clade.name} from paleontological archive`
+        : `Reintroduced founder specimen of ${clade.name}`,
+      clade.id
+    );
+    return creature;
+  }
+
   private pushPulse(
     x: number,
     y: number,
     maxRadius: number,
     hue: number,
-    kind: VisualPulse['kind']
+    kind: VisualPulse['kind'],
+    angle?: number
   ): void {
-    if (this.pulses.length > 48) this.pulses.shift();
+    if (this.pulses.length > 56) this.pulses.shift();
     this.pulses.push({
       x,
       y,
-      radius: 4,
+      radius: kind === 'jetpulse' ? 3 : 4,
       maxRadius,
       hue,
-      alpha: kind === 'speciation' ? 0.95 : 0.72,
+      alpha: kind === 'speciation' ? 0.95 : kind === 'jetpulse' ? 0.56 : 0.72,
       kind,
+      angle,
     });
   }
 
@@ -1722,6 +1791,32 @@ export class PelagosWorld {
 
     if (this.telemetry.length > 240) {
       this.telemetry.shift();
+    }
+
+    // Evaluate macro-ecological transitions and record naturalist bulletins
+    const bulletin = this.ecology.evaluate(
+      this.tick,
+      this.maxGeneration,
+      this.telemetry,
+      this.taxonomy,
+      this.creatures
+    );
+    if (bulletin) {
+      this.latestBulletin = bulletin;
+      this.taxonomy.addNote(
+        bulletin.tick,
+        bulletin.generation,
+        'ecology',
+        `${bulletin.title}: ${bulletin.detail}`,
+        bulletin.speciesId
+      );
+      this.pendingEvents.push({
+        type: 'ecology',
+        x: WORLD_WIDTH * 0.5,
+        y: WORLD_HEIGHT * 0.5,
+        hue: bulletin.hue,
+        intensity: 0.7,
+      });
     }
   }
 }

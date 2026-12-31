@@ -194,6 +194,8 @@ export interface VisualPulse {
   hue: number;
   alpha: number;
   kind: 'birth' | 'bite' | 'mutagen' | 'speciation' | 'death' | 'jetpulse' | 'courtship';
+  /** Optional orientation angle (radians) for directional pulses such as medusa vortex rings. */
+  angle?: number;
 }
 
 export interface Clade {
@@ -203,6 +205,7 @@ export interface Clade {
   bornTick: number;
   extinctTick: number | null;
   generation: number;
+  peakGeneration: number;
   hue: number;
   trophicGuild: TrophicGuild;
   founderGenome: Genome;
@@ -216,9 +219,27 @@ export interface FieldNote {
   id: number;
   tick: number;
   generation: number;
-  kind: 'speciation' | 'extinction' | 'milestone' | 'intervention';
+  kind: 'speciation' | 'extinction' | 'milestone' | 'intervention' | 'ecology';
   text: string;
   speciesId?: number;
+}
+
+export type EcologyEventKind =
+  | 'bloom'
+  | 'radiation'
+  | 'cascade'
+  | 'extinction-wave'
+  | 'dominance'
+  | 'swarm';
+
+export interface EcologicalBulletin {
+  kind: EcologyEventKind;
+  title: string;
+  detail: string;
+  tick: number;
+  generation: number;
+  speciesId?: number;
+  hue: number;
 }
 
 export interface TelemetryPoint {
@@ -262,7 +283,7 @@ export interface WorldConfig {
 }
 
 export interface SimEvent {
-  type: 'birth' | 'speciation' | 'predation' | 'extinction' | 'mutagen' | 'medusa' | 'courtship';
+  type: 'birth' | 'speciation' | 'predation' | 'extinction' | 'mutagen' | 'medusa' | 'courtship' | 'ecology';
   x: number;
   y: number;
   hue: number;

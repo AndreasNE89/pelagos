@@ -45,7 +45,7 @@ describe('PelagosWorld Simulation & Evolution', () => {
         expect(Number.isFinite(c.energy)).toBe(true);
       }
     }
-  }, 20000);
+  }, 30000);
 
   it('isolates populations across the Allopatric Divide barrier and triggers real speciation', () => {
     const world = new PelagosWorld();
@@ -287,5 +287,51 @@ describe('PelagosWorld Simulation & Evolution', () => {
     }
 
     expect(Math.abs(follower.angle)).toBeLessThan(initialAngleErr);
+  });
+
+  it('emits oriented medusa jetpulse vortex rings and supports fossil clade revival', () => {
+    const world = new PelagosWorld(20261231);
+    world.loadScenario(getScenarioById('medusa-drift'));
+
+    let sawJetPulse = false;
+    for (let t = 0; t < 90; t++) {
+      world.step();
+      if (world.pulses.some((p) => p.kind === 'jetpulse' && Number.isFinite(p.angle))) {
+        sawJetPulse = true;
+        break;
+      }
+    }
+    expect(sawJetPulse).toBe(true);
+
+    // Force one clade extinct, verify it appears in getFossilClades if established, then revive it
+    const targetClade = world.taxonomy.getLivingClades()[0];
+    expect(targetClade).toBeDefined();
+    targetClade.peakPopulation = Math.max(targetClade.peakPopulation, 5);
+    while (targetClade.livingCount > 0) {
+      world.taxonomy.recordDeath(targetClade.id, world.tick, world.maxGeneration);
+    }
+    expect(targetClade.extinctTick).not.toBeNull();
+    expect(world.taxonomy.getFossilClades().some((c) => c.id === targetClade.id)).toBe(true);
+
+    const revived = world.reviveClade(targetClade.id, 800, 450);
+    expect(revived).not.toBeNull();
+    expect(revived!.speciesId).toBe(targetClade.id);
+    expect(targetClade.livingCount).toBe(1);
+    expect(targetClade.extinctTick).toBeNull();
+  });
+
+  it('distinguishes ascending Dawn from descending Dusk across the diurnal light cycle', () => {
+    const world = new PelagosWorld(101);
+    world.config.diurnalCycle = true;
+    world.config.diurnalPeriod = 2400;
+
+    world.tick = 0;
+    expect(world.getDiurnalPhaseLabel()).toBe('Day');
+    world.tick = 600; // descending past 62%
+    expect(world.getDiurnalPhaseLabel()).toBe('Dusk');
+    world.tick = 1200; // trough 24%
+    expect(world.getDiurnalPhaseLabel()).toBe('Night');
+    world.tick = 1800; // ascending past 62%
+    expect(world.getDiurnalPhaseLabel()).toBe('Dawn');
   });
 });

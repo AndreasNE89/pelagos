@@ -1,16 +1,21 @@
 import { Clade, Genome, SavedSpecimen } from '../sim/types';
 import { PelagosWorld } from '../sim/world';
 import { SCENARIOS } from '../sim/scenarios';
-import { crossoverGenome, decodeDNA, mutateGenome } from '../sim/genome';
+import { crossoverGenome, decodeDNA, getBodyPlanKind, mutateGenome } from '../sim/genome';
 import { renderSpecimenPortrait } from '../render/portrait';
 import { PRNG, clamp } from '../sim/prng';
 
 export type ObservatoryTab = 'cladogram' | 'telemetry' | 'jar' | 'lab';
+export type CladeFilter = 'all' | 'living' | 'fossils';
 
 export interface ObservatoryCallbacks {
   onClose: () => void;
   onHighlightSpecies: (speciesId: number | null) => void;
   onFocusCreature: (creatureId: number) => void;
+  onFocusSpeciesMember: (speciesId: number) => void;
+  onReviveClade: (cladeId: number) => void;
+  onCollectClade: (clade: Clade) => void;
+  onSculptClade: (clade: Clade) => void;
   onOpenSculptor: () => void;
   onExportWorld: () => void;
   onImportWorldFile: (file: File) => void;
@@ -37,14 +42,20 @@ export class ObservatoryDrawer {
 
   private isOpen = false;
   private highlightedSpeciesId: number | null = null;
+  private selectedCladeId: number | null = null;
+  private cladeFilter: CladeFilter = 'all';
   private showExtinctEphemeral = false;
   private spliceParentA: string | null = null;
   private spliceParentB: string | null = null;
   private lastRenderTick = -1;
   private jarDirty = true;
+  private cladogramBuilt = false;
+  private cladeRowMap: Map<number, SVGGElement> = new Map();
+  private lastMonographKey = '';
   private labBuilt = false;
   private telemetryBuilt = false;
   private pointerDownInBody = false;
+  private lastWorldRef: PelagosWorld | null = null;
 
   constructor(callbacks: ObservatoryCallbacks) {
     this.callbacks = callbacks;
@@ -107,6 +118,9 @@ export class ObservatoryDrawer {
     this.bodyEl.scrollTop = 0;
     this.lastRenderTick = -1;
     this.jarDirty = true;
+    this.cladogramBuilt = false;
+    this.cladeRowMap.clear();
+    this.lastMonographKey = '';
     this.labBuilt = false;
     this.telemetryBuilt = false;
   }
@@ -149,25 +163,147 @@ export class ObservatoryDrawer {
     }
   }
 
-  /** Interactive phylogenetic tree SVG showing living & established evolutionary lineages cleanly. */
+  /** Persistent-shell interactive phylogenetic tree SVG + Fossil Monograph Card (zero live DOM thrashing). */
   private renderCladogram(world: PelagosWorld): void {
+    this.lastWorldRef = world;
     const allClades = world.taxonomy.getAllClades();
     const living = world.taxonomy.getLivingClades();
+    const fossils = world.taxonomy.getFossilClades();
 
-    // Keep all living clades, their ancestors, and established fossil clades (peak >= 4) by default
+    if (this.selectedCladeId !== null && !world.taxonomy.clades.has(this.selectedCladeId)) {
+      this.selectedCladeId = null;
+    }
+
+    if (!this.cladogramBuilt) {
+      this.bodyEl.innerHTML = `
+        <div class="obs-summary-strip">
+          <div><span class="muted">Living</span> <strong class="num" data-cl="living">0</strong></div>
+          <div><span class="muted">Fossils</span> <strong class="num" data-cl="fossils">0</strong></div>
+          <div><span class="muted">Generation</span> <strong class="num" data-cl="gen">1</strong></div>
+        </div>
+        <div class="cladogram-toolbar">
+          <div class="clade-filters" role="group" aria-label="Filter clades">
+            <button class="mini-btn" data-cfilter="all">All</button>
+            <button class="mini-btn" data-cfilter="living">Living</button>
+            <button class="mini-btn" data-cfilter="fossils">Fossils (0)</button>
+          </div>
+          <button class="mini-btn hidden" data-act="toggle-eph"></button>
+        </div>
+        <div class="cladogram-wrap" data-cl="wrap">
+          <div class="empty-jar hidden" data-cl="empty"></div>
+          <svg viewBox="0 0 374 150" width="374" height="150" class="cladogram-svg" data-cl="svg">
+            <g data-layer="lines"></g>
+            <g data-layer="nodes"></g>
+          </svg>
+        </div>
+        <div data-cl="monograph"></div>
+        <p class="obs-caption" data-cl="hint">Click any living or extinct clade to inspect its founder monograph, highlight members, or revive fossil DNA.</p>
+      `;
+
+      // Stable event listeners attached ONCE so live refreshes never drop clicks or focus!
+      this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-cfilter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.cladeFilter = btn.dataset.cfilter as CladeFilter;
+          if (this.lastWorldRef) this.renderCladogram(this.lastWorldRef);
+        });
+      });
+
+      this.bodyEl.querySelector('[data-act="toggle-eph"]')?.addEventListener('click', () => {
+        this.showExtinctEphemeral = !this.showExtinctEphemeral;
+        if (this.lastWorldRef) this.renderCladogram(this.lastWorldRef);
+      });
+
+      // Delegated row click on stable .cladogram-wrap container
+      this.bodyEl.querySelector<HTMLElement>('[data-cl="wrap"]')?.addEventListener('click', (e) => {
+        const row = (e.target as Element).closest<SVGGElement>('.clade-row');
+        if (!row || !this.lastWorldRef) return;
+        const w = this.lastWorldRef;
+        const spId = Number(row.dataset.species);
+        const clade = w.taxonomy.clades.get(spId);
+        if (this.selectedCladeId === spId) {
+          this.selectedCladeId = null;
+          this.highlightedSpeciesId = null;
+        } else {
+          this.selectedCladeId = spId;
+          this.highlightedSpeciesId = clade && clade.livingCount > 0 ? spId : null;
+        }
+        this.callbacks.onHighlightSpecies(this.highlightedSpeciesId);
+        this.lastMonographKey = '';
+        this.renderCladogram(w);
+      });
+
+      // Delegated monograph button clicks on stable slot
+      this.bodyEl.querySelector<HTMLElement>('[data-cl="monograph"]')?.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-act]');
+        if (!btn || !this.lastWorldRef) return;
+        const w = this.lastWorldRef;
+        const selected = this.selectedCladeId !== null ? w.taxonomy.clades.get(this.selectedCladeId) ?? null : null;
+        const act = btn.dataset.act;
+        if (act === 'clade-locate' && selected && selected.livingCount > 0) {
+          this.callbacks.onFocusSpeciesMember(selected.id);
+        } else if (act === 'clade-revive' && selected) {
+          this.callbacks.onReviveClade(selected.id);
+          this.lastMonographKey = '';
+          this.renderCladogram(w);
+        } else if (act === 'clade-collect' && selected) {
+          this.callbacks.onCollectClade(selected);
+        } else if (act === 'clade-sculpt' && selected) {
+          this.callbacks.onSculptClade(selected);
+        } else if (act === 'clade-clear') {
+          this.selectedCladeId = null;
+          this.highlightedSpeciesId = null;
+          this.callbacks.onHighlightSpecies(null);
+          this.lastMonographKey = '';
+          this.renderCladogram(w);
+        }
+      });
+
+      this.cladogramBuilt = true;
+      this.lastMonographKey = '';
+    }
+
+    // Keep clades according to active filter while retaining tree connectivity when viewing 'all'
     const keepIds = new Set<number>();
-    for (const c of allClades) {
-      if (this.showExtinctEphemeral || c.livingCount > 0 || c.peakPopulation >= 4 || c.parentId === null) {
-        keepIds.add(c.id);
-        let pid = c.parentId;
-        while (pid !== null && !keepIds.has(pid)) {
-          keepIds.add(pid);
-          pid = world.taxonomy.clades.get(pid)?.parentId ?? null;
+    if (this.cladeFilter === 'living') {
+      for (const c of living) keepIds.add(c.id);
+    } else if (this.cladeFilter === 'fossils') {
+      for (const c of fossils) keepIds.add(c.id);
+    } else {
+      for (const c of allClades) {
+        if (this.showExtinctEphemeral || c.livingCount > 0 || c.peakPopulation >= 3 || c.parentId === null) {
+          keepIds.add(c.id);
+          let pid = c.parentId;
+          while (pid !== null && !keepIds.has(pid)) {
+            keepIds.add(pid);
+            pid = world.taxonomy.clades.get(pid)?.parentId ?? null;
+          }
         }
       }
     }
     const clades = allClades.filter((c) => keepIds.has(c.id));
-    const hiddenCount = allClades.length - clades.length;
+    const hiddenCount = this.cladeFilter === 'all' ? allClades.length - clades.length : 0;
+
+    // Update persistent counters & filter button states in-place
+    const elLiv = this.bodyEl.querySelector('[data-cl="living"]');
+    const elFos = this.bodyEl.querySelector('[data-cl="fossils"]');
+    const elGen = this.bodyEl.querySelector('[data-cl="gen"]');
+    if (elLiv) elLiv.textContent = `${living.length}`;
+    if (elFos) elFos.textContent = `${fossils.length}`;
+    if (elGen) elGen.textContent = `${world.maxGeneration}`;
+
+    this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-cfilter]').forEach((btn) => {
+      const f = btn.dataset.cfilter as CladeFilter;
+      btn.classList.toggle('primary', f === this.cladeFilter);
+      if (f === 'fossils') btn.textContent = `Fossils (${fossils.length})`;
+    });
+    const ephBtn = this.bodyEl.querySelector<HTMLButtonElement>('[data-act="toggle-eph"]');
+    if (ephBtn) {
+      const showBtn = hiddenCount > 0 || (this.cladeFilter === 'all' && this.showExtinctEphemeral);
+      ephBtn.classList.toggle('hidden', !showBtn);
+      if (showBtn) {
+        ephBtn.textContent = this.showExtinctEphemeral ? 'Hide ephemeral' : `+${hiddenCount} brief`;
+      }
+    }
 
     // Build parent -> children map with living clades prioritized near the top of each subtree
     const childrenMap = new Map<number | null, Clade[]>();
@@ -202,7 +338,7 @@ export class ObservatoryDrawer {
     const maxTick = Math.max(240, world.tick);
     const svgW = 374;
     const rowH = 26;
-    const svgH = Math.max(180, ordered.length * rowH + 30);
+    const svgH = Math.max(150, ordered.length * rowH + 28);
     const leftPad = 14;
     const timelineW = 198;
     const posMap = new Map<number, { x: number; y: number }>();
@@ -214,20 +350,48 @@ export class ObservatoryDrawer {
     }
 
     const linesSvg: string[] = [];
-    const nodesSvg: string[] = [];
+    const svgNs = 'http://www.w3.org/2000/svg';
+
+    const wrap = this.bodyEl.querySelector<HTMLElement>('[data-cl="wrap"]');
+    const emptyEl = wrap?.querySelector<HTMLElement>('[data-cl="empty"]');
+    const svgEl = wrap?.querySelector<SVGSVGElement>('[data-cl="svg"]');
+    const linesLayer = svgEl?.querySelector<SVGGElement>('[data-layer="lines"]');
+    const nodesLayer = svgEl?.querySelector<SVGGElement>('[data-layer="nodes"]');
+
+    if (emptyEl && svgEl) {
+      if (ordered.length === 0) {
+        emptyEl.textContent =
+          this.cladeFilter === 'fossils'
+            ? 'No established extinct fossils yet. Fast-forward evolution to populate the fossil museum.'
+            : 'No lineages match this filter.';
+        emptyEl.classList.remove('hidden');
+        svgEl.classList.add('hidden');
+      } else {
+        emptyEl.classList.add('hidden');
+        svgEl.classList.remove('hidden');
+        const nextViewBox = `0 0 ${svgW} ${svgH}`;
+        if (svgEl.getAttribute('viewBox') !== nextViewBox) {
+          svgEl.setAttribute('viewBox', nextViewBox);
+          svgEl.setAttribute('height', `${svgH}`);
+        }
+      }
+    }
+
+    const activeRowIds = new Set<number>();
 
     for (const item of ordered) {
       const c = item.clade;
+      activeRowIds.add(c.id);
       const pos = posMap.get(c.id)!;
       const endTick = c.extinctTick ?? world.tick;
       const endX = leftPad + Math.max(pos.x - leftPad + 14, (endTick / maxTick) * timelineW);
       const isLiving = c.livingCount > 0;
-      const isHi = this.highlightedSpeciesId === c.id;
+      const isSelected = this.selectedCladeId === c.id;
+      const isHi = this.highlightedSpeciesId === c.id || isSelected;
       const strokeCol = isLiving
         ? `hsl(${Math.round(c.hue)}, 72%, 66%)`
-        : 'rgba(180, 192, 198, 0.34)';
+        : 'rgba(180, 192, 198, 0.36)';
 
-      // Elbow branch from parent
       if (c.parentId !== null && posMap.has(c.parentId)) {
         const pPos = posMap.get(c.parentId)!;
         const branchX = Math.max(pPos.x, pos.x - 10);
@@ -240,7 +404,6 @@ export class ObservatoryDrawer {
         );
       }
 
-      // Horizontal lifespan bar
       linesSvg.push(
         `<line x1="${pos.x.toFixed(1)}" y1="${pos.y.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${pos.y.toFixed(
           1
@@ -249,91 +412,165 @@ export class ObservatoryDrawer {
         }" />`
       );
 
-      // Node dot + interactive row label
-      const labelColor = isHi ? '#e5a94c' : isLiving ? '#e9e5da' : 'rgba(233, 229, 218, 0.44)';
-      const countBadge = isLiving ? `${c.livingCount}` : '†';
-      nodesSvg.push(`
-        <g class="clade-row" data-species="${c.id}" style="cursor:pointer">
-          <rect x="0" y="${(pos.y - 11).toFixed(1)}" width="${svgW}" height="22" fill="${
-            isHi ? 'rgba(229, 169, 76, 0.14)' : 'transparent'
-          }" rx="4" />
-          <circle cx="${pos.x.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="${isLiving ? 3.6 : 2.6}" fill="${strokeCol}" />
-          ${
-            !isLiving
-              ? `<path d="M ${(endX - 3).toFixed(1)} ${(pos.y - 3).toFixed(1)} L ${(endX + 3).toFixed(
-                  1
-                )} ${(pos.y + 3).toFixed(1)} M ${(endX + 3).toFixed(1)} ${(pos.y - 3).toFixed(
-                  1
-                )} L ${(endX - 3).toFixed(1)} ${(pos.y + 3).toFixed(1)}" stroke="rgba(223,108,92,0.72)" stroke-width="1.2"/>`
-              : `<circle cx="${endX.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="2.4" fill="${strokeCol}" />`
-          }
-          <text x="${(timelineW + 18).toFixed(1)}" y="${(pos.y + 3.5).toFixed(
-            1
-          )}" fill="${labelColor}" font-family="'Iowan Old Style', Georgia, serif" font-style="italic" font-size="11.5">${escapeHtml(
-            c.name
-          )}</text>
-          <text x="${svgW - 8}" y="${(pos.y + 3.5).toFixed(
-            1
-          )}" text-anchor="end" fill="${
-            isLiving ? 'rgba(233, 229, 218, 0.82)' : 'rgba(233, 229, 218, 0.36)'
-          }" font-family="'SF Mono', ui-monospace, monospace" font-size="10.5">${countBadge}</text>
-        </g>
-      `);
+      // Keyed SVG row reconciliation: update existing <g class="clade-row"> in-place so clicks & focus never drop!
+      if (nodesLayer) {
+        let g = this.cladeRowMap.get(c.id);
+        if (!g) {
+          g = document.createElementNS(svgNs, 'g');
+          g.setAttribute('class', 'clade-row');
+          g.dataset.species = `${c.id}`;
+          g.style.cursor = 'pointer';
+
+          const bg = document.createElementNS(svgNs, 'rect');
+          bg.setAttribute('x', '0');
+          bg.setAttribute('width', `${svgW}`);
+          bg.setAttribute('height', '22');
+          bg.setAttribute('rx', '4');
+
+          const startDot = document.createElementNS(svgNs, 'circle');
+
+          const endDot = document.createElementNS(svgNs, 'circle');
+          endDot.setAttribute('r', '2.4');
+
+          const endCross = document.createElementNS(svgNs, 'path');
+          endCross.setAttribute('stroke', 'rgba(223,108,92,0.72)');
+          endCross.setAttribute('stroke-width', '1.2');
+
+          const nameText = document.createElementNS(svgNs, 'text');
+          nameText.setAttribute('x', `${(timelineW + 18).toFixed(1)}`);
+          nameText.setAttribute('font-family', "'Iowan Old Style', Georgia, serif");
+          nameText.setAttribute('font-style', 'italic');
+          nameText.setAttribute('font-size', '11.5');
+
+          const countText = document.createElementNS(svgNs, 'text');
+          countText.setAttribute('x', `${svgW - 8}`);
+          countText.setAttribute('text-anchor', 'end');
+          countText.setAttribute('font-family', "'SF Mono', ui-monospace, monospace");
+          countText.setAttribute('font-size', '10.5');
+
+          g.append(bg, startDot, endDot, endCross, nameText, countText);
+          this.cladeRowMap.set(c.id, g);
+          nodesLayer.appendChild(g);
+        }
+
+        const bg = g.children[0] as SVGRectElement;
+        const startDot = g.children[1] as SVGCircleElement;
+        const endDot = g.children[2] as SVGCircleElement;
+        const endCross = g.children[3] as SVGPathElement;
+        const nameText = g.children[4] as SVGTextElement;
+        const countText = g.children[5] as SVGTextElement;
+
+        const labelColor = isHi ? '#e5a94c' : isLiving ? '#e9e5da' : 'rgba(233, 229, 218, 0.54)';
+        const countColor = isLiving ? 'rgba(233, 229, 218, 0.82)' : 'rgba(229, 169, 76, 0.65)';
+        const countBadge = isLiving ? `${c.livingCount}` : `†${c.peakPopulation}`;
+
+        bg.setAttribute('y', (pos.y - 11).toFixed(1));
+        bg.setAttribute('fill', isHi ? 'rgba(229, 169, 76, 0.14)' : 'transparent');
+
+        startDot.setAttribute('cx', pos.x.toFixed(1));
+        startDot.setAttribute('cy', pos.y.toFixed(1));
+        startDot.setAttribute('r', isLiving ? '3.6' : '2.6');
+        startDot.setAttribute('fill', strokeCol);
+
+        if (isLiving) {
+          endDot.style.display = '';
+          endDot.setAttribute('cx', endX.toFixed(1));
+          endDot.setAttribute('cy', pos.y.toFixed(1));
+          endDot.setAttribute('fill', strokeCol);
+          endCross.style.display = 'none';
+        } else {
+          endDot.style.display = 'none';
+          endCross.style.display = '';
+          endCross.setAttribute(
+            'd',
+            `M ${(endX - 3).toFixed(1)} ${(pos.y - 3).toFixed(1)} L ${(endX + 3).toFixed(
+              1
+            )} ${(pos.y + 3).toFixed(1)} M ${(endX + 3).toFixed(1)} ${(pos.y - 3).toFixed(
+              1
+            )} L ${(endX - 3).toFixed(1)} ${(pos.y + 3).toFixed(1)}`
+          );
+        }
+
+        nameText.setAttribute('y', (pos.y + 3.5).toFixed(1));
+        nameText.setAttribute('fill', labelColor);
+        if (nameText.textContent !== c.name) nameText.textContent = c.name;
+
+        countText.setAttribute('y', (pos.y + 3.5).toFixed(1));
+        countText.setAttribute('fill', countColor);
+        if (countText.textContent !== countBadge) countText.textContent = countBadge;
+      }
     }
 
-    const prevWrapScroll = this.bodyEl.querySelector<HTMLElement>('.cladogram-wrap')?.scrollTop ?? 0;
-
-    this.bodyEl.innerHTML = `
-      <div class="obs-summary-strip">
-        <div><span class="muted">Living species</span> <strong class="num">${living.length}</strong></div>
-        <div><span class="muted">Lineages shown</span> <strong class="num">${clades.length}</strong></div>
-        <div><span class="muted">Generation</span> <strong class="num">${world.maxGeneration}</strong></div>
-      </div>
-      <div class="cladogram-toolbar">
-        <p class="obs-caption">Click a species to highlight living members in the tank.</p>
-        ${
-          hiddenCount > 0 || this.showExtinctEphemeral
-            ? `<button class="mini-btn" data-act="toggle-eph">${
-                this.showExtinctEphemeral ? 'Hide short-lived' : `+${hiddenCount} short-lived`
-              }</button>`
-            : ''
+    if (linesLayer) {
+      linesLayer.innerHTML = linesSvg.join('');
+    }
+    if (nodesLayer) {
+      for (const [id, g] of this.cladeRowMap) {
+        if (!activeRowIds.has(id)) {
+          g.remove();
+          this.cladeRowMap.delete(id);
         }
-      </div>
-      <div class="cladogram-wrap">
-        <svg viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}" class="cladogram-svg">
-          ${linesSvg.join('')}
-          ${nodesSvg.join('')}
-        </svg>
-      </div>
-      ${
-        this.highlightedSpeciesId !== null
-          ? `<button class="action-btn full-width" data-act="clear-hi">Clear species highlight</button>`
-          : ''
       }
+    }
+
+    const selectedClade = this.selectedCladeId !== null ? world.taxonomy.clades.get(this.selectedCladeId) ?? null : null;
+    const monoSlot = this.bodyEl.querySelector<HTMLElement>('[data-cl="monograph"]');
+    const hintEl = this.bodyEl.querySelector<HTMLElement>('[data-cl="hint"]');
+    if (hintEl) hintEl.classList.toggle('hidden', selectedClade !== null);
+
+    const monoKey = selectedClade
+      ? `${selectedClade.id}:${selectedClade.livingCount}:${selectedClade.peakPopulation}:${selectedClade.peakGeneration}:${selectedClade.extinctTick ?? 'L'}`
+      : 'none';
+    if (monoSlot && monoKey !== this.lastMonographKey) {
+      this.lastMonographKey = monoKey;
+      monoSlot.innerHTML = selectedClade ? this.renderCladeMonographHtml(selectedClade, world) : '';
+      if (selectedClade) {
+        const cv = monoSlot.querySelector<HTMLCanvasElement>('[data-ref="clade-portrait"]');
+        if (cv) renderSpecimenPortrait(cv, selectedClade.founderGenome, 0.9);
+      }
+    }
+  }
+
+  private renderCladeMonographHtml(c: Clade, world: PelagosWorld): string {
+    const isLiving = c.livingCount > 0;
+    const plan = getBodyPlanKind(c.founderGenome.bodyPlan);
+    const planLabel = plan === 'medusa' ? 'Medusa' : plan === 'pteropod' ? 'Winged ray' : 'Polychaete';
+    const parent = c.parentId !== null ? world.taxonomy.clades.get(c.parentId) : null;
+    const spanSec = Math.max(1, Math.round(((c.extinctTick ?? world.tick) - c.bornTick) / 30));
+    const optC = Math.round(4 + c.founderGenome.preferredTemp * 44);
+    const badgeClass = isLiving ? 'living' : 'fossil';
+    const badgeText = isLiving
+      ? `Living · ${c.livingCount} active (peak ${c.peakPopulation})`
+      : `Extinct Fossil · Peak ${c.peakPopulation}`;
+
+    return `
+      <div class="clade-monograph">
+        <div class="clade-mono-top">
+          <canvas class="clade-mono-thumb" width="176" height="120" data-ref="clade-portrait"></canvas>
+          <div class="clade-mono-info">
+            <div class="clade-mono-head">
+              <span class="clade-mono-name">${escapeHtml(c.name)}</span>
+              <button class="icon-btn" data-act="clade-clear" title="Clear selection" aria-label="Clear clade selection">×</button>
+            </div>
+            <div class="clade-badge ${badgeClass}">${badgeText}</div>
+            <div class="clade-mono-trait">${escapeHtml(c.traitNote)}</div>
+            <div class="clade-mono-meta">
+              ${planLabel} · ${c.trophicGuild} · ${optC} °C · Gen ${c.generation}${
+                c.peakGeneration > c.generation ? `–${c.peakGeneration}` : ''
+              } · ${spanSec}s${parent ? ` · from ${escapeHtml(parent.name)}` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="clade-mono-actions">
+          ${isLiving ? `<button class="mini-btn primary" data-act="clade-locate">Locate</button>` : ''}
+          <button class="mini-btn ${!isLiving ? 'primary' : ''}" data-act="clade-revive">${
+            isLiving ? 'Spawn founder' : 'Revive fossil'
+          }</button>
+          <button class="mini-btn" data-act="clade-collect">Collect</button>
+          <button class="mini-btn" data-act="clade-sculpt">Sculpt</button>
+        </div>
+      </div>
     `;
-
-    const newWrap = this.bodyEl.querySelector<HTMLElement>('.cladogram-wrap');
-    if (newWrap && prevWrapScroll > 0) newWrap.scrollTop = prevWrapScroll;
-
-    this.bodyEl.querySelector('[data-act="toggle-eph"]')?.addEventListener('click', () => {
-      this.showExtinctEphemeral = !this.showExtinctEphemeral;
-      this.renderCladogram(world);
-    });
-
-    this.bodyEl.querySelectorAll<SVGGElement>('.clade-row').forEach((row) => {
-      row.addEventListener('click', () => {
-        const spId = Number(row.dataset.species);
-        this.highlightedSpeciesId = this.highlightedSpeciesId === spId ? null : spId;
-        this.callbacks.onHighlightSpecies(this.highlightedSpeciesId);
-        this.renderCladogram(world);
-      });
-    });
-
-    this.bodyEl.querySelector('[data-act="clear-hi"]')?.addEventListener('click', () => {
-      this.highlightedSpeciesId = null;
-      this.callbacks.onHighlightSpecies(null);
-      this.renderCladogram(world);
-    });
   }
 
   /** Real-time multi-series ecological and trait-evolution telemetry plots + in-place Living World Records (zero scroll/click reset!). */
@@ -698,7 +935,7 @@ export class ObservatoryDrawer {
         ${this.sliderHtml('mutationRate', 'Mutation rate', cfg.mutationRate, 0.02, 0.65, 0.01, `${Math.round(cfg.mutationRate * 100)}%`)}
         ${this.sliderHtml('ventIntensity', 'Hydrothermal vent flow', cfg.ventIntensity, 0, 2.0, 0.05, `${Math.round(cfg.ventIntensity * 100)}%`)}
         ${this.sliderHtml('vorticity', 'Fluid vorticity', cfg.vorticity, 0, 3.2, 0.05, cfg.vorticity.toFixed(2))}
-        ${this.sliderHtml('viscosity', 'Water viscosity', cfg.viscosity, 0.0006, 0.012, 0.0002, cfg.viscosity.toFixed(4))}
+        ${this.sliderHtml('viscosity', 'Water viscosity', cfg.viscosity, 0.0006, 0.012, 0.0001, cfg.viscosity.toFixed(4))}
         ${this.sliderHtml('carryingCapacity', 'Carrying capacity', cfg.carryingCapacity, 80, 260, 5, `${cfg.carryingCapacity}`)}
         <label class="toggle-row" for="toggle-diurnal">
           <span>Diurnal day and night cycle</span>

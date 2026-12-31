@@ -108,6 +108,15 @@ export class Camera {
     };
   }
 
+  /** Half-extents of the currently visible viewport in world units (for spatial culling & audio). */
+  getVisibleHalfExtents(): { halfW: number; halfH: number } {
+    const invScale = 1 / this.getScale();
+    return {
+      halfW: this.viewWidth * 0.5 * invScale,
+      halfH: this.viewHeight * 0.5 * invScale,
+    };
+  }
+
   /** Normalized world UV rectangle currently visible on screen [u0, v0, u1, v1] for WebGL shader alignment. */
   getVisibleWorldUV(): [number, number, number, number] {
     const tl = this.screenToWorld(0, 0);

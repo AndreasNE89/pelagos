@@ -33,6 +33,7 @@ export class SpecimenInspector {
 
   private titleEl: HTMLElement;
   private subtitleEl: HTMLElement;
+  private behaviorEl: HTMLElement;
   private perishedBannerEl: HTMLElement;
   private portraitCanvas: HTMLCanvasElement;
   private sensoryCanvas: HTMLCanvasElement;
@@ -51,7 +52,13 @@ export class SpecimenInspector {
 
   private currentCreature: Creature | null = null;
   private preserved: PreservedSpecimen | null = null;
+  private lastRenderedGenome: Genome | null = null;
   private isFollowing = false;
+
+  // Reusable zero buffers for perished specimen connectome (avoids per-frame allocation)
+  private readonly zeroInputs = new Float32Array(BRAIN_INPUTS);
+  private readonly zeroOutputs = new Float32Array(BRAIN_OUTPUTS);
+  private readonly zeroHidden = new Float32Array(12);
 
   constructor(callbacks: InspectorCallbacks) {
     this.root = document.createElement('aside');
@@ -66,6 +73,7 @@ export class SpecimenInspector {
         </div>
         <button class="icon-btn" data-act="close" title="Close inspector" aria-label="Close inspector">×</button>
       </div>
+      <div class="behavior-pill hidden" data-ref="behavior"></div>
       <div class="perished-banner hidden" data-ref="perished">Specimen perished — genome preserved</div>
       <div class="inspector-hero">
         <canvas class="portrait-canvas" width="272" height="184"></canvas>
@@ -114,6 +122,7 @@ export class SpecimenInspector {
 
     this.titleEl = this.root.querySelector('.inspector-species')!;
     this.subtitleEl = this.root.querySelector('.inspector-sub')!;
+    this.behaviorEl = this.root.querySelector('[data-ref="behavior"]')!;
     this.perishedBannerEl = this.root.querySelector('[data-ref="perished"]')!;
     this.portraitCanvas = this.root.querySelector('.portrait-canvas')!;
     this.sensoryCanvas = this.root.querySelector('.sensory-canvas')!;
@@ -164,6 +173,7 @@ export class SpecimenInspector {
   clearPreserved(): void {
     this.preserved = null;
     this.currentCreature = null;
+    this.lastRenderedGenome = null;
     this.root.classList.add('hidden');
   }
 
@@ -218,7 +228,14 @@ export class SpecimenInspector {
         Math.hypot(creature.vx, creature.vy)
       )} μm/s`;
 
-      this.renderGenomeDetails(g);
+      const behav = describeBehavior(creature);
+      this.behaviorEl.textContent = behav.label;
+      this.behaviorEl.className = `behavior-pill ${behav.tone}`;
+
+      if (this.lastRenderedGenome !== g) {
+        this.renderGenomeDetails(g);
+        this.lastRenderedGenome = g;
+      }
       renderSpecimenPortrait(this.portraitCanvas, g, timeSec);
       this.drawSensoryStrip(creature);
       this.drawConnectome(g, creature.brainState, creature.lastInputs, creature.lastOutputs);
@@ -226,6 +243,7 @@ export class SpecimenInspector {
     } else if (this.preserved) {
       // Preserved snapshot when an inspected specimen dies — keeps Collect & Revive accessible!
       const p = this.preserved;
+      this.behaviorEl.classList.add('hidden');
       this.perishedBannerEl.classList.remove('hidden');
       this.followBtn.disabled = true;
       this.mutateBtn.disabled = true;
@@ -235,14 +253,17 @@ export class SpecimenInspector {
       this.healthFill.style.width = '0%';
       this.healthText.textContent = '0%';
       this.vitalsEl.textContent = `Lived ${Math.round(p.age)}s, offspring ${p.offspringCount}`;
-      this.renderGenomeDetails(p.genome);
+      if (this.lastRenderedGenome !== p.genome) {
+        this.renderGenomeDetails(p.genome);
+        this.lastRenderedGenome = p.genome;
+      }
       renderSpecimenPortrait(this.portraitCanvas, p.genome, 0);
       this.drawSensoryStrip(null);
       this.drawConnectome(
         p.genome,
-        new Float32Array(p.genome.brain.hiddenCount),
-        new Float32Array(BRAIN_INPUTS),
-        new Float32Array(BRAIN_OUTPUTS)
+        this.zeroHidden.subarray(0, p.genome.brain.hiddenCount),
+        this.zeroInputs,
+        this.zeroOutputs
       );
     }
   }
@@ -506,4 +527,32 @@ export class SpecimenInspector {
       ctx.fillText(MOTOR_LABELS[i], outPos[i].x + 7, outPos[i].y);
     }
   }
+}
+
+function describeBehavior(c: Creature): { label: string; tone: string } {
+  if (c.visionLeftThreat + c.visionRightThreat > 0.32) {
+    return { label: 'Evading predator', tone: 'warn' };
+  }
+  if (c.courtshipTargetId !== null) {
+    return { label: 'Bioluminescent courtship', tone: 'amber' };
+  }
+  if (c.visionLeftFood + c.visionRightFood > 0.25 && c.genome.trophic > 0.5) {
+    return { label: 'Pursuing prey', tone: 'warn' };
+  }
+  if (c.draftingFactor > 0.26) {
+    return {
+      label: `Drafting slipstream (−${Math.round(c.draftingFactor * 24)}% drag)`,
+      tone: 'teal',
+    };
+  }
+  if (c.localTemp > 0.42 && c.genome.preferredTemp > 0.45) {
+    return { label: 'Vent chemosynthesis', tone: 'amber' };
+  }
+  if (c.localNutrient > 0.5 && c.genome.trophic < 0.68) {
+    return { label: 'Grazing nutrient plume', tone: 'teal' };
+  }
+  if (c.lastOutputs[2] > 0.35) {
+    return { label: 'Burst propulsion', tone: 'neutral' };
+  }
+  return { label: 'Pelagic cruising', tone: 'neutral' };
 }

@@ -182,8 +182,8 @@ export class OrganismRenderer {
 
     ctx.restore();
 
-    // 7. Calibrated screen-space optical scale bar (bottom-left)
-    this.drawScaleBar(ctx, camera);
+    // 7. Calibrated screen-space optical scale bar + subtle diurnal illumination phase (bottom-left)
+    this.drawScaleBar(ctx, camera, world);
   }
 
   private stepAndDrawMotes(
@@ -491,6 +491,17 @@ export class OrganismRenderer {
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
         ctx.stroke();
+      } else if (p.kind === 'jetpulse') {
+        // Oriented elliptical medusa hydrodynamic vortex ring
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle ?? 0);
+        ctx.strokeStyle = `hsla(${p.hue}, 82%, 82%, ${(alpha * 0.48).toFixed(3)})`;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, Math.max(1.5, p.radius * 0.36), p.radius, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
       } else if (p.kind === 'courtship') {
         ctx.strokeStyle = `hsla(${p.hue}, 88%, 82%, ${(alpha * 0.55).toFixed(3)})`;
         ctx.lineWidth = 1.2;
@@ -667,7 +678,7 @@ export class OrganismRenderer {
     ctx.restore();
   }
 
-  private drawScaleBar(ctx: CanvasRenderingContext2D, camera: Camera): void {
+  private drawScaleBar(ctx: CanvasRenderingContext2D, camera: Camera, world: PelagosWorld): void {
     const pxPerWorld = camera.getScale() * this.dpr;
     const candidates = [50, 100, 250, 500];
     let chosenUm = 250;
@@ -683,37 +694,49 @@ export class OrganismRenderer {
     }
 
     const padX = 20 * this.dpr;
-    const padY = this.canvas.height - 20 * this.dpr;
-    const label = `${chosenUm} μm   ${camera.getMagnification()}×`;
+    // Lift scale bar above wrapped dock on narrower tablet viewports to prevent overlap
+    const bottomInset = camera.viewWidth < 1140 ? 114 : 24;
+    const padY = this.canvas.height - bottomInset * this.dpr;
+    let solarTag = '';
+    if (world.config.sunlight <= 0.02) {
+      solarTag = '   Abyssal';
+    } else if (world.config.diurnalCycle) {
+      const dLight = world.getDiurnalLight();
+      const pct = Math.round(dLight * 100);
+      const phaseWord = world.getDiurnalPhaseLabel();
+      solarTag = `   ${phaseWord} ${pct}%`;
+    }
+    const label = `${chosenUm} μm   ${camera.getMagnification()}×${solarTag}`;
 
     ctx.save();
     ctx.font = `${10.5 * this.dpr}px "SF Mono", ui-monospace, Menlo, monospace`;
     const textW = ctx.measureText(label).width;
-    const boxW = Math.max(barPx, textW) + 16 * this.dpr;
-    const boxH = 30 * this.dpr;
+    const boxW = Math.max(barPx, textW) + 18 * this.dpr;
+    const boxH = 34 * this.dpr;
+    const lineY = padY - 1 * this.dpr;
 
-    ctx.fillStyle = 'rgba(6, 16, 24, 0.62)';
-    ctx.strokeStyle = 'rgba(233, 229, 218, 0.14)';
+    ctx.fillStyle = 'rgba(6, 16, 24, 0.68)';
+    ctx.strokeStyle = 'rgba(233, 229, 218, 0.16)';
     ctx.lineWidth = 1 * this.dpr;
     ctx.beginPath();
-    ctx.roundRect(padX - 8 * this.dpr, padY - 24 * this.dpr, boxW, boxH, 7 * this.dpr);
+    ctx.roundRect(padX - 9 * this.dpr, padY - 26 * this.dpr, boxW, boxH, 7 * this.dpr);
     ctx.fill();
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(233, 229, 218, 0.72)';
-    ctx.fillStyle = 'rgba(233, 229, 218, 0.86)';
+    ctx.strokeStyle = 'rgba(233, 229, 218, 0.74)';
+    ctx.fillStyle = 'rgba(233, 229, 218, 0.88)';
     ctx.lineWidth = 1.4 * this.dpr;
 
     const tickH = 4 * this.dpr;
     ctx.beginPath();
-    ctx.moveTo(padX, padY - tickH);
-    ctx.lineTo(padX, padY);
-    ctx.lineTo(padX + barPx, padY);
-    ctx.lineTo(padX + barPx, padY - tickH);
+    ctx.moveTo(padX, lineY - tickH);
+    ctx.lineTo(padX, lineY);
+    ctx.lineTo(padX + barPx, lineY);
+    ctx.lineTo(padX + barPx, lineY - tickH);
     ctx.stroke();
 
     ctx.textAlign = 'left';
-    ctx.fillText(label, padX, padY - 8 * this.dpr);
+    ctx.fillText(label, padX, lineY - 9 * this.dpr);
     ctx.restore();
   }
 }

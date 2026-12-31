@@ -103,6 +103,7 @@ export class TaxonomyRegistry {
       bornTick: tick,
       extinctTick: null,
       generation,
+      peakGeneration: generation,
       hue: genome.hue,
       trophicGuild: guild,
       founderGenome: cloneGenome(genome),
@@ -147,6 +148,7 @@ export class TaxonomyRegistry {
     if (distParent < this.speciationThreshold) {
       parentClade.livingCount++;
       parentClade.totalBorn++;
+      if (generation > parentClade.peakGeneration) parentClade.peakGeneration = generation;
       if (parentClade.livingCount > parentClade.peakPopulation) {
         parentClade.peakPopulation = parentClade.livingCount;
       }
@@ -167,6 +169,7 @@ export class TaxonomyRegistry {
     if (nearestLiving) {
       nearestLiving.livingCount++;
       nearestLiving.totalBorn++;
+      if (generation > nearestLiving.peakGeneration) nearestLiving.peakGeneration = generation;
       if (nearestLiving.livingCount > nearestLiving.peakPopulation) {
         nearestLiving.peakPopulation = nearestLiving.livingCount;
       }
@@ -185,6 +188,7 @@ export class TaxonomyRegistry {
 
     parentClade.livingCount++;
     parentClade.totalBorn++;
+    if (generation > parentClade.peakGeneration) parentClade.peakGeneration = generation;
     if (parentClade.livingCount > parentClade.peakPopulation) {
       parentClade.peakPopulation = parentClade.livingCount;
     }
@@ -213,11 +217,13 @@ export class TaxonomyRegistry {
     this.cladeOrder = this.cladeOrder.filter((id) => !removeSet.has(id));
   }
 
-  recordBirthInExisting(speciesId: number): void {
+  recordBirthInExisting(speciesId: number, generation = 1): void {
     const c = this.clades.get(speciesId);
     if (!c) return;
     c.livingCount++;
     c.totalBorn++;
+    c.extinctTick = null; // Clear extinction timestamp if revived into the tank
+    if (generation > c.peakGeneration) c.peakGeneration = generation;
     if (c.livingCount > c.peakPopulation) c.peakPopulation = c.livingCount;
   }
 
@@ -256,9 +262,20 @@ export class TaxonomyRegistry {
       text,
       speciesId,
     });
-    if (this.notes.length > 80) {
-      this.notes.length = 80;
+    if (this.notes.length > 100) {
+      this.notes.length = 100;
     }
+  }
+
+  /** Notable extinct clades (peak >= 3) preserved for the interactive Fossil Record Museum. */
+  getFossilClades(): Clade[] {
+    const out: Clade[] = [];
+    for (const id of this.cladeOrder) {
+      const c = this.clades.get(id);
+      if (c && c.livingCount === 0 && c.peakPopulation >= 3) out.push(c);
+    }
+    out.sort((a, b) => b.peakPopulation - a.peakPopulation || (b.extinctTick ?? 0) - (a.extinctTick ?? 0));
+    return out;
   }
 
   getLivingClades(): Clade[] {

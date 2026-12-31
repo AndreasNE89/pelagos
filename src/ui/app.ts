@@ -2,6 +2,7 @@ import { PelagosWorld } from '../sim/world';
 import { SCENARIOS, getScenarioById } from '../sim/scenarios';
 import {
   ArchetypeId,
+  Clade,
   Creature,
   Genome,
   OpticalMode,
@@ -17,6 +18,7 @@ import { Camera } from '../render/camera';
 import { WebGLFluidRenderer } from '../render/webglFluid';
 import { OrganismRenderer, OverlayState } from '../render/organismRenderer';
 import { captureSpecimenPlate } from '../render/plateCapture';
+import { ClipRecorder } from '../render/clipRecorder';
 import { HydrophoneAudio } from '../audio/hydrophone';
 import { SpecimenInspector } from './inspector';
 import { ObservatoryDrawer } from './observatory';
@@ -34,6 +36,7 @@ export class PelagosApp {
   private fluidRenderer: WebGLFluidRenderer;
   private organismRenderer: OrganismRenderer;
   private audio: HydrophoneAudio;
+  private clipRecorder: ClipRecorder;
   private inspector: SpecimenInspector;
   private observatory: ObservatoryDrawer;
   private genomeLab: GenomeLab;
@@ -45,12 +48,16 @@ export class PelagosApp {
   private scenarioSelect!: HTMLSelectElement;
   private censusEl!: HTMLElement;
   private statusToastEl!: HTMLElement;
+  private bulletinEl!: HTMLButtonElement;
+  private guideBackdropEl!: HTMLElement;
   private toolSubbarEl!: HTMLElement;
   private pauseBtn!: HTMLButtonElement;
   private jumpBtn!: HTMLButtonElement;
   private audioBtn!: HTMLButtonElement;
   private audioScopeCanvas!: HTMLCanvasElement;
   private trailsBtn!: HTMLButtonElement;
+  private clipBtn: HTMLButtonElement | null = null;
+  private guideBtn!: HTMLButtonElement;
   private obsBtn!: HTMLButtonElement;
 
   private mode: OpticalMode = 'darkfield';
@@ -70,6 +77,12 @@ export class PelagosApp {
   private isPointerDown = false;
   private isPanning = false;
   private spaceHeld = false;
+  private spaceUsedForPan = false;
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private lastPinchDist = 0;
+  private lastPinchMidX = 0;
+  private lastPinchMidY = 0;
+  private navKeys = new Set<string>();
   private jetDragStart: { x: number; y: number } | null = null;
   private lastScreenX = 0;
   private lastScreenY = 0;
@@ -81,6 +94,10 @@ export class PelagosApp {
 
   private jar: SavedSpecimen[] = [];
   private toastTimer: number | null = null;
+  private bulletinTimer: number | null = null;
+  private lastBulletinTick = -1;
+  private lastBulletinSpeciesId: number | null = null;
+  private guideOpen = false;
   private lastFrameMs = performance.now();
   private simAccumulator = 0;
   private frameCounter = 0;
@@ -92,6 +109,7 @@ export class PelagosApp {
     this.world.loadScenario(SCENARIOS[0]);
     this.camera = new Camera();
     this.audio = new HydrophoneAudio();
+    this.clipRecorder = new ClipRecorder();
     this.jar = loadSpecimenJar();
 
     mount.innerHTML = '';
@@ -200,6 +218,36 @@ export class PelagosApp {
           this.camera.focusOn(c.x, c.y, Math.max(1.85, this.camera.targetZoom));
         }
       },
+      onFocusSpeciesMember: (speciesId) => {
+        const member = this.world.creatures.find((c) => c.speciesId === speciesId);
+        if (member) {
+          this.selectedCreatureId = member.id;
+          this.followSelected = true;
+          this.inspector.setFollowState(true);
+          this.camera.focusOn(member.x, member.y, Math.max(1.9, this.camera.targetZoom));
+        }
+      },
+      onReviveClade: (cladeId) => {
+        const pt = this.findOpenWaterNear(this.camera.x, this.camera.y);
+        if (!pt) {
+          this.showToast('Pan camera over open water to revive fossil');
+          return;
+        }
+        const revived = this.world.reviveClade(cladeId, pt.x, pt.y);
+        if (revived) {
+          this.selectedCreatureId = revived.id;
+          this.followSelected = true;
+          this.inspector.setFollowState(true);
+          this.camera.focusOn(revived.x, revived.y, Math.max(1.8, this.camera.targetZoom));
+          this.showToast(`Revived ${this.world.taxonomy.getSpeciesName(cladeId)}`);
+        }
+      },
+      onCollectClade: (clade: Clade) => {
+        this.collectGenome(clade.founderGenome, clade.name, clade.peakGeneration);
+      },
+      onSculptClade: (clade: Clade) => {
+        this.genomeLab.open(clade.founderGenome, clade.name);
+      },
       onOpenSculptor: () => {
         this.genomeLab.open();
       },
@@ -257,6 +305,9 @@ export class PelagosApp {
 
     const leftCluster = document.createElement('div');
     leftCluster.className = 'top-cluster left';
+    const clipBtnHtml = ClipRecorder.isSupported()
+      ? `<button class="subtle-btn rec-btn" data-act="clip" title="Record WebM microscope clip (V)">Clip</button>`
+      : '';
     leftCluster.innerHTML = `
       <div class="brand-lockup">
         <span class="brand-name">Pelagos</span>
@@ -268,6 +319,8 @@ export class PelagosApp {
       <button class="subtle-btn" data-act="reset-scen" title="Restart scenario (R)">Restart</button>
       <button class="subtle-btn" data-act="trails" title="Toggle swimming motion ribbons (T)">Trails</button>
       <button class="subtle-btn" data-act="plate" title="Download specimen plate PNG (P)">Plate</button>
+      ${clipBtnHtml}
+      <button class="subtle-btn guide-btn" data-act="guide" title="Field guide and keyboard shortcuts (?)" aria-label="Field guide and shortcuts">?</button>
     `;
 
     const rightCluster = document.createElement('div');
@@ -286,6 +339,25 @@ export class PelagosApp {
 
     this.statusToastEl = document.createElement('div');
     this.statusToastEl.className = 'toast hidden';
+
+    this.bulletinEl = document.createElement('button');
+    this.bulletinEl.className = 'bulletin-banner hidden';
+    this.bulletinEl.type = 'button';
+    this.bulletinEl.setAttribute('aria-live', 'polite');
+    this.bulletinEl.addEventListener('click', () => {
+      if (this.lastBulletinSpeciesId !== null) {
+        const member = this.world.creatures.find((c) => c.speciesId === this.lastBulletinSpeciesId);
+        if (member) {
+          this.selectedCreatureId = member.id;
+          this.followSelected = true;
+          this.inspector.setFollowState(true);
+          this.camera.focusOn(member.x, member.y, Math.max(1.85, this.camera.targetZoom));
+        }
+      }
+      this.bulletinEl.classList.add('hidden');
+    });
+
+    this.guideBackdropEl = this.buildFieldGuideModal();
 
     const bottomDock = document.createElement('footer');
     bottomDock.className = 'bottom-dock';
@@ -326,11 +398,13 @@ export class PelagosApp {
     `;
 
     bottomDock.append(this.toolSubbarEl, dockRow);
-    mount.append(topBar, this.statusToastEl, bottomDock);
+    mount.append(topBar, this.statusToastEl, this.bulletinEl, this.guideBackdropEl, bottomDock);
 
     this.scenarioSelect = topBar.querySelector('.scenario-select')!;
     this.censusEl = topBar.querySelector('[data-ref="census"]')!;
     this.trailsBtn = topBar.querySelector('[data-act="trails"]')!;
+    this.clipBtn = topBar.querySelector('[data-act="clip"]');
+    this.guideBtn = topBar.querySelector('[data-act="guide"]')!;
     this.pauseBtn = dockRow.querySelector('[data-act="pause"]')!;
     this.jumpBtn = dockRow.querySelector('[data-act="jump"]')!;
     this.audioBtn = dockRow.querySelector('[data-act="audio"]')!;
@@ -345,6 +419,8 @@ export class PelagosApp {
     });
     this.trailsBtn.addEventListener('click', () => this.toggleTrails());
     topBar.querySelector('[data-act="plate"]')!.addEventListener('click', () => this.handleCapturePlate());
+    this.clipBtn?.addEventListener('click', () => this.toggleClipRecording());
+    topBar.querySelector('[data-act="guide"]')!.addEventListener('click', () => this.toggleFieldGuide());
 
     topBar.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -551,6 +627,8 @@ export class PelagosApp {
     this.followSelected = false;
     this.inspector.clearPreserved();
     this.highlightSpeciesId = null;
+    this.lastBulletinTick = -1;
+    this.bulletinEl.classList.add('hidden');
     this.jumpingTicksRemaining = 0;
     this.jumpBtn.classList.remove('active');
     this.jumpBtn.textContent = '+500 ticks';
@@ -582,6 +660,139 @@ export class PelagosApp {
     }
   }
 
+  private findOpenWaterNear(wx: number, wy: number): { x: number; y: number } | null {
+    for (let attempt = 0; attempt < 28; attempt++) {
+      const r = attempt === 0 ? 0 : 18 + attempt * 8;
+      const ang = this.uiRng.range(0, Math.PI * 2);
+      const x = Math.max(40, Math.min(WORLD_WIDTH - 40, wx + Math.cos(ang) * r));
+      const y = Math.max(40, Math.min(WORLD_HEIGHT - 40, wy + Math.sin(ang) * r));
+      if (!this.world.fluid.isSolidWorld(x, y)) return { x, y };
+    }
+    return null;
+  }
+
+  private cycleSelectedSpecimen(dir: 1 | -1): void {
+    const list = this.world.creatures;
+    if (list.length === 0) return;
+    const sorted = list.slice().sort((a, b) => a.id - b.id);
+    const curIdx = sorted.findIndex((c) => c.id === this.selectedCreatureId);
+    const nextIdx = curIdx < 0 ? 0 : (curIdx + dir + sorted.length) % sorted.length;
+    const chosen = sorted[nextIdx];
+    this.selectedCreatureId = chosen.id;
+    this.followSelected = true;
+    this.inspector.setFollowState(true);
+    this.camera.focusOn(chosen.x, chosen.y, Math.max(1.85, this.camera.targetZoom));
+  }
+
+  private toggleClipRecording(): void {
+    if (!ClipRecorder.isSupported()) {
+      this.showToast('Video clip recording is not supported in this browser');
+      return;
+    }
+    if (this.clipRecorder.isRecording()) {
+      this.clipRecorder.stop();
+      return;
+    }
+    const base = `pelagos-${this.world.scenarioId}-gen${this.world.maxGeneration}`;
+    const ok = this.clipRecorder.start(
+      this.organismCanvas.width,
+      this.organismCanvas.height,
+      base,
+      (saved) => {
+        if (this.clipBtn) {
+          this.clipBtn.classList.remove('recording');
+          this.clipBtn.textContent = 'Clip';
+        }
+        this.showToast(saved ? 'Saved darkfield WebM clip' : 'Recording stopped');
+      }
+    );
+    if (ok && this.clipBtn) {
+      this.clipBtn.classList.add('recording');
+      this.clipBtn.textContent = 'Rec 00s';
+      this.showToast('Recording microscope clip (up to 12s)…');
+    }
+  }
+
+  private toggleFieldGuide(force?: boolean): void {
+    const next = force ?? !this.guideOpen;
+    if (next === this.guideOpen) return;
+    this.guideOpen = next;
+    this.guideBackdropEl.classList.toggle('hidden', !this.guideOpen);
+    if (this.guideOpen) {
+      this.guideBackdropEl.querySelector<HTMLButtonElement>('[data-act="close-guide"]')?.focus();
+    } else {
+      this.guideBtn?.focus();
+    }
+  }
+
+  private buildFieldGuideModal(): HTMLElement {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'guide-backdrop hidden';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-label', 'Pelagos field guide and shortcuts');
+    backdrop.innerHTML = `
+      <div class="guide-card">
+        <div class="gl-header">
+          <div>
+            <h2 class="gl-title">Microscope field guide</h2>
+            <p class="gl-sub">Keyboard navigation, touch gestures, and wet-lab optics</p>
+          </div>
+          <button class="icon-btn" data-act="close-guide" aria-label="Close field guide">×</button>
+        </div>
+        <div class="guide-grid">
+          <div class="guide-col">
+            <div class="guide-head">Stage and camera</div>
+            <div class="guide-row"><kbd>Drag / WASD / Arrows</kbd><span>Pan optical stage</span></div>
+            <div class="guide-row"><kbd>Scroll / + / −</kbd><span>Zoom objective (8×–46×)</span></div>
+            <div class="guide-row"><kbd>Pinch (2 fingers)</kbd><span>Touch zoom and pan</span></div>
+            <div class="guide-row"><kbd>Hold Space + Drag</kbd><span>Pan with any tool active</span></div>
+            <div class="guide-row"><kbd>Double-click</kbd><span>Focus specimen or reset view</span></div>
+            <div class="guide-row"><kbd>[ / ]</kbd><span>Cycle living specimens</span></div>
+            <div class="guide-row"><kbd>F / 0</kbd><span>Follow specimen / reset view</span></div>
+          </div>
+          <div class="guide-col">
+            <div class="guide-head">Instruments and lab</div>
+            <div class="guide-row"><kbd>1 – 8</kbd><span>Switch wet-lab tools</span></div>
+            <div class="guide-row"><kbd>Space</kbd><span>Pause or resume time</span></div>
+            <div class="guide-row"><kbd>T</kbd><span>Bioluminescent motion ribbons</span></div>
+            <div class="guide-row"><kbd>M</kbd><span>Spatial underwater hydrophone</span></div>
+            <div class="guide-row"><kbd>O</kbd><span>Evolutionary observatory &amp; fossils</span></div>
+            <div class="guide-row"><kbd>P / V</kbd><span>Capture PNG plate / WebM clip</span></div>
+            <div class="guide-row"><kbd>R / ?</kbd><span>Restart scenario / toggle guide</span></div>
+          </div>
+        </div>
+        <p class="obs-caption" style="padding: 0 16px 14px;">
+          Tip: Open <strong>Observatory → Cladogram</strong> and click any living or extinct clade to view its Ernst Haeckel monograph and revive fossil DNA.
+        </p>
+      </div>
+    `;
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) this.toggleFieldGuide(false);
+    });
+    backdrop.querySelector('[data-act="close-guide"]')!.addEventListener('click', () => {
+      this.toggleFieldGuide(false);
+    });
+    return backdrop;
+  }
+
+  private showBulletin(title: string, detail: string, speciesId?: number): void {
+    this.lastBulletinSpeciesId = speciesId ?? null;
+    this.bulletinEl.replaceChildren();
+    const tag = document.createElement('span');
+    tag.className = 'bulletin-tag';
+    tag.textContent = title;
+    const desc = document.createElement('span');
+    desc.className = 'bulletin-detail';
+    desc.textContent = detail;
+    this.bulletinEl.append(tag, desc);
+    this.bulletinEl.classList.remove('hidden');
+    if (this.bulletinTimer !== null) window.clearTimeout(this.bulletinTimer);
+    this.bulletinTimer = window.setTimeout(() => {
+      this.bulletinEl.classList.add('hidden');
+    }, 4800);
+  }
+
   private showToast(msg: string): void {
     this.statusToastEl.textContent = msg;
     this.statusToastEl.classList.remove('hidden');
@@ -601,6 +812,22 @@ export class PelagosApp {
       const rect = el.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
+      this.activePointers.set(e.pointerId, { x: sx, y: sy });
+
+      // Multi-touch pinch-zoom & two-finger pan (iPad & trackpad touch support)
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        this.lastPinchDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        this.lastPinchMidX = (pts[0].x + pts[1].x) * 0.5;
+        this.lastPinchMidY = (pts[0].y + pts[1].y) * 0.5;
+        this.jetDragStart = null;
+        this.isPanning = false;
+        this.isPointerDown = false;
+        this.followSelected = false;
+        this.inspector.setFollowState(false);
+        return;
+      }
+
       const w = this.camera.screenToWorld(sx, sy);
 
       this.isPointerDown = true;
@@ -612,6 +839,7 @@ export class PelagosApp {
       this.cursorWorldY = w.y;
 
       if (e.button === 1 || this.spaceHeld || (e.button === 2 && this.activeTool !== 'rock')) {
+        if (this.spaceHeld) this.spaceUsedForPan = true;
         this.isPanning = true;
         this.followSelected = false;
         this.inspector.setFollowState(false);
@@ -620,7 +848,8 @@ export class PelagosApp {
       }
 
       if (this.activeTool === 'observe') {
-        const hit = this.world.findCreatureAt(w.x, w.y, 34 / this.camera.zoom);
+        const hitPad = (e.pointerType === 'touch' ? 44 : 34) / this.camera.zoom;
+        const hit = this.world.findCreatureAt(w.x, w.y, hitPad);
         if (hit) {
           this.selectedCreatureId = hit.id;
         } else {
@@ -666,9 +895,32 @@ export class PelagosApp {
       const rect = el.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
+
+      if (this.activePointers.has(e.pointerId)) {
+        this.activePointers.set(e.pointerId, { x: sx, y: sy });
+      }
+
+      if (this.activePointers.size >= 2) {
+        const pts = Array.from(this.activePointers.values());
+        const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const midX = (pts[0].x + pts[1].x) * 0.5;
+        const midY = (pts[0].y + pts[1].y) * 0.5;
+        if (this.lastPinchDist > 0) {
+          this.camera.panByScreen(midX - this.lastPinchMidX, midY - this.lastPinchMidY);
+          const ratio = dist / this.lastPinchDist;
+          if (Math.abs(ratio - 1) > 0.002) {
+            this.camera.zoomAtScreen(ratio, midX, midY);
+          }
+        }
+        this.lastPinchDist = dist;
+        this.lastPinchMidX = midX;
+        this.lastPinchMidY = midY;
+        return;
+      }
+
       const w = this.camera.screenToWorld(sx, sy);
 
-      this.cursorInCanvas = true;
+      this.cursorInCanvas = e.pointerType !== 'touch';
       this.cursorWorldX = w.x;
       this.cursorWorldY = w.y;
 
@@ -710,8 +962,12 @@ export class PelagosApp {
       this.lastWorldY = w.y;
     });
 
-    const endPointer = () => {
-      if (this.activeTool === 'jet' && this.jetDragStart) {
+    const endPointer = (e: PointerEvent) => {
+      this.activePointers.delete(e.pointerId);
+      if (this.activePointers.size < 2) {
+        this.lastPinchDist = 0;
+      }
+      if (this.activeTool === 'jet' && this.jetDragStart && this.activePointers.size === 0) {
         const dx = this.cursorWorldX - this.jetDragStart.x;
         const dy = this.cursorWorldY - this.jetDragStart.y;
         const dist = Math.hypot(dx, dy);
@@ -721,17 +977,21 @@ export class PelagosApp {
         this.jetDragStart = null;
         this.showToast('Placed directional current jet');
       }
-      this.isPointerDown = false;
-      this.isPanning = false;
-      this.syncActiveToolUI();
+      if (this.activePointers.size === 0) {
+        this.isPointerDown = false;
+        this.isPanning = false;
+        this.syncActiveToolUI();
+      }
     };
     el.addEventListener('pointerup', endPointer);
     el.addEventListener('pointercancel', endPointer);
     el.addEventListener('pointerleave', () => {
       this.cursorInCanvas = false;
-      this.jetDragStart = null;
-      this.isPointerDown = false;
-      this.isPanning = false;
+      if (this.activePointers.size === 0) {
+        this.jetDragStart = null;
+        this.isPointerDown = false;
+        this.isPanning = false;
+      }
     });
 
     el.addEventListener(
@@ -770,11 +1030,47 @@ export class PelagosApp {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       if (e.code === 'Space') {
         e.preventDefault();
-        this.spaceHeld = true;
-        this.togglePause();
+        if (!e.repeat) {
+          this.spaceHeld = true;
+          this.spaceUsedForPan = false;
+        }
         return;
       }
+
       const key = e.key.toLowerCase();
+      if (
+        key === 'arrowup' ||
+        key === 'arrowdown' ||
+        key === 'arrowleft' ||
+        key === 'arrowright' ||
+        key === 'w' ||
+        key === 'a' ||
+        key === 's' ||
+        key === 'd'
+      ) {
+        this.navKeys.add(key);
+        this.followSelected = false;
+        this.inspector.setFollowState(false);
+        return;
+      }
+
+      if (key === '=' || key === '+') {
+        this.camera.zoomAtScreen(1.22, this.camera.viewWidth * 0.5, this.camera.viewHeight * 0.5);
+        return;
+      }
+      if (key === '-' || key === '_') {
+        this.camera.zoomAtScreen(1 / 1.22, this.camera.viewWidth * 0.5, this.camera.viewHeight * 0.5);
+        return;
+      }
+      if (key === ']') {
+        this.cycleSelectedSpecimen(1);
+        return;
+      }
+      if (key === '[') {
+        this.cycleSelectedSpecimen(-1);
+        return;
+      }
+
       if (key === '1') this.setTool('observe');
       else if (key === '2') this.setTool('stir');
       else if (key === '3') this.setTool('feed');
@@ -785,6 +1081,8 @@ export class PelagosApp {
       else if (key === '8') this.setTool('spawn');
       else if (key === 't') this.toggleTrails();
       else if (key === 'p') this.handleCapturePlate();
+      else if (key === 'v') this.toggleClipRecording();
+      else if (key === '?' || key === 'h') this.toggleFieldGuide();
       else if (key === 'o') {
         const next = !this.observatory.getOpen();
         this.observatory.setOpen(next);
@@ -802,6 +1100,10 @@ export class PelagosApp {
         this.inspector.setFollowState(false);
         this.camera.resetView();
       } else if (key === 'escape') {
+        if (this.guideOpen) {
+          this.toggleFieldGuide(false);
+          return;
+        }
         if (this.genomeLab.getOpen()) {
           this.genomeLab.close();
           return;
@@ -815,7 +1117,21 @@ export class PelagosApp {
     });
 
     window.addEventListener('keyup', (e) => {
-      if (e.code === 'Space') this.spaceHeld = false;
+      if (e.code === 'Space') {
+        if (this.spaceHeld && !this.spaceUsedForPan) {
+          this.togglePause();
+        }
+        this.spaceHeld = false;
+        this.spaceUsedForPan = false;
+        return;
+      }
+      this.navKeys.delete(e.key.toLowerCase());
+    });
+
+    window.addEventListener('blur', () => {
+      this.navKeys.clear();
+      this.spaceHeld = false;
+      this.spaceUsedForPan = false;
     });
   }
 
@@ -893,6 +1209,20 @@ export class PelagosApp {
       }
     }
 
+    // Continuous keyboard stage panning (WASD / Arrow keys)
+    if (this.navKeys.size > 0 && !this.guideOpen && !this.genomeLab.getOpen()) {
+      let kx = 0;
+      let ky = 0;
+      if (this.navKeys.has('arrowleft') || this.navKeys.has('a')) kx += 1;
+      if (this.navKeys.has('arrowright') || this.navKeys.has('d')) kx -= 1;
+      if (this.navKeys.has('arrowup') || this.navKeys.has('w')) ky += 1;
+      if (this.navKeys.has('arrowdown') || this.navKeys.has('s')) ky -= 1;
+      if (kx !== 0 || ky !== 0) {
+        const panPx = 460 * rawDt;
+        this.camera.panByScreen(kx * panPx, ky * panPx);
+      }
+    }
+
     this.camera.update(rawDt);
 
     const dLight = this.world.getDiurnalLight();
@@ -914,9 +1244,44 @@ export class PelagosApp {
     };
     this.organismRenderer.render(this.world, this.camera, overlay, this.paused ? 0 : rawDt);
 
+    if (this.clipRecorder.isRecording()) {
+      const scen = getScenarioById(this.world.scenarioId);
+      this.clipRecorder.captureFrame(
+        this.fluidCanvas,
+        this.organismCanvas,
+        `Pelagos — ${scen.name} · Gen ${this.world.maxGeneration} · ${this.camera.getMagnification()}×`,
+        nowMs
+      );
+      if (this.clipBtn && this.frameCounter % 10 === 0) {
+        const sec = Math.floor(this.clipRecorder.getElapsedSec(nowMs));
+        this.clipBtn.textContent = `Rec ${String(sec).padStart(2, '0')}s`;
+      }
+    }
+
     const events = this.world.drainEvents();
-    this.audio.update(this.world.fluid.meanKineticEnergy, events, inspected);
+    const vis = this.camera.getVisibleHalfExtents();
+    this.audio.update(
+      this.world.fluid.meanKineticEnergy,
+      events,
+      inspected,
+      {
+        camX: this.camera.x,
+        camY: this.camera.y,
+        visHalfW: vis.halfW,
+        visHalfH: vis.halfH,
+        zoom: this.camera.zoom,
+      },
+      this.world.vents,
+      this.world.config.ventIntensity
+    );
     this.drawAudioScope();
+
+    // Surface newly detected macro-ecological naturalist bulletins unobtrusively
+    const bul = this.world.latestBulletin;
+    if (bul && bul.tick !== this.lastBulletinTick && this.jumpingTicksRemaining === 0) {
+      this.lastBulletinTick = bul.tick;
+      this.showBulletin(bul.title, bul.detail, bul.speciesId);
+    }
 
     if (this.genomeLab.getOpen()) {
       this.genomeLab.render(nowMs / 1000);

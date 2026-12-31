@@ -293,6 +293,110 @@ export const SCENARIOS: readonly ScenarioDefinition[] = [
       w.spawnArchetype('predator', 800, 260, 10, 220);
     },
   },
+  {
+    id: 'tidal-siphon',
+    name: 'Tidal Siphon',
+    summary:
+      'A twin-chamber basalt Venturi canyon accelerates warm nutrient plumes through a fierce central strait, selecting for streamlined racers and alcove biofilm grazers.',
+    seed: 20260419,
+    config: {
+      sunlight: 1.05,
+      diurnalCycle: true,
+      diurnalPeriod: 2200,
+      viscosity: 0.002,
+      vorticity: 2.1,
+      mutationRate: 0.27,
+      ventIntensity: 1.3,
+      ambientTemp: 0.24,
+      nutrientRegen: 1.1,
+      carryingCapacity: 175,
+      westSunlightMultiplier: 1.15,
+      eastSunlightMultiplier: 0.85,
+      currentProfile: 'none',
+    },
+    setup: (w) => {
+      // Hourglass Venturi basalt walls pinching center into a crisp tidal canyon
+      w.drawRockLine(660, 18, 760, 290, 26);
+      w.drawRockLine(940, 18, 840, 290, 26);
+      w.drawRockLine(660, WORLD_HEIGHT - 18, 760, 610, 26);
+      w.drawRockLine(940, WORLD_HEIGHT - 18, 840, 610, 26);
+
+      // Sheltered leeward basalt eddies in each chamber
+      w.drawRockDisk(300, 270, 32);
+      w.drawRockDisk(1300, 630, 32);
+
+      // Opposing tidal siphon jets creating a dramatic figure-eight circulation
+      w.addJet(700, 415, 0.0, 1.45, 52);
+      w.addJet(900, 485, Math.PI, 1.45, 52);
+      w.addJet(240, 640, -Math.PI * 0.45, 0.9, 54);
+      w.addJet(1360, 260, Math.PI * 0.55, 0.9, 54);
+
+      // Vent fueling the lower eastern chamber
+      w.addVent(1140, WORLD_HEIGHT - 88, 1.35, 56);
+      w.addVent(460, WORLD_HEIGHT - 88, 0.95, 48);
+
+      w.seedNutrientBloom(380, 460, 1.4, 210);
+      w.seedNutrientBloom(1220, 440, 1.4, 210);
+      w.seedNutrientBloom(800, 450, 1.2, 130);
+
+      w.spawnArchetype('grazer', 360, 450, 22, 180);
+      w.spawnArchetype('pteropod', 1200, 360, 20, 190);
+      w.spawnArchetype('medusa', 1180, 580, 12, 160);
+      w.spawnArchetype('thermophile', 1130, WORLD_HEIGHT - 170, 8, 90);
+      w.spawnArchetype('predator', 450, 340, 9, 190);
+    },
+  },
+  {
+    id: 'thermal-archipelago',
+    name: 'Thermal Archipelago',
+    summary:
+      'Sunlit basalt atolls crowned in emerald biofilm hover over abyssal hydrothermal trenches, sparking parallel radiation across gliding rays, medusae, and vent specialists.',
+    seed: 18991104,
+    config: {
+      sunlight: 1.0,
+      diurnalCycle: true,
+      diurnalPeriod: 2600,
+      viscosity: 0.0025,
+      vorticity: 1.55,
+      mutationRate: 0.29,
+      ventIntensity: 1.45,
+      ambientTemp: 0.2,
+      nutrientRegen: 1.15,
+      carryingCapacity: 185,
+      westSunlightMultiplier: 1.1,
+      eastSunlightMultiplier: 1.05,
+      currentProfile: 'upwelling',
+    },
+    setup: (w) => {
+      // Three stepped volcanic atoll arches with sunlit biofilm coves
+      w.drawRockLine(230, 320, 370, 270, 24);
+      w.drawRockDisk(390, 285, 24);
+
+      w.drawRockLine(720, 410, 880, 395, 26);
+      w.drawRockDisk(800, 430, 22);
+
+      w.drawRockLine(1210, 275, 1365, 330, 24);
+      w.drawRockDisk(1195, 295, 24);
+
+      // Three hydrothermal trench chimneys staggered beneath the archipelago (clear of bottom dock)
+      w.addVent(340, WORLD_HEIGHT - 138, 1.35, 54);
+      w.addVent(800, WORLD_HEIGHT - 132, 1.5, 60);
+      w.addVent(1260, WORLD_HEIGHT - 138, 1.35, 54);
+
+      w.seedNutrientBloom(320, 210, 1.35, 170);
+      w.seedNutrientBloom(800, 260, 1.45, 190);
+      w.seedNutrientBloom(1280, 210, 1.35, 170);
+      w.seedNutrientBloom(800, 650, 1.3, 180);
+
+      w.spawnArchetype('grazer', 310, 200, 18, 150);
+      w.spawnArchetype('pteropod', 800, 250, 18, 190);
+      w.spawnArchetype('medusa', 1280, 240, 16, 170);
+      w.spawnArchetype('thermophile', 345, WORLD_HEIGHT - 210, 8, 85);
+      w.spawnArchetype('thermophile', 800, WORLD_HEIGHT - 215, 10, 95);
+      w.spawnArchetype('thermophile', 1255, WORLD_HEIGHT - 210, 8, 85);
+      w.spawnArchetype('predator', 800, 520, 8, 260);
+    },
+  },
 ];
 
 export function getScenarioById(id: string): ScenarioDefinition {

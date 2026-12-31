@@ -1,5 +1,76 @@
-import { Creature, SimEvent, WORLD_WIDTH } from '../sim/types';
+import { Creature, HydrothermalVent, SimEvent, WORLD_WIDTH } from '../sim/types';
 import { clamp } from '../sim/prng';
+
+export interface HydrophoneViewport {
+  camX: number;
+  camY: number;
+  visHalfW: number;
+  visHalfH: number;
+  zoom: number;
+}
+
+export interface SpatialAudioSample {
+  pan: number;
+  gain: number;
+}
+
+/**
+ * Map a world coordinate to camera-relative stereo pan and distance attenuation.
+ * Zooming into a region focuses acoustic clarity onto organisms inside the microscope lens.
+ */
+export function computeSpatialAudio(
+  wx: number,
+  wy: number,
+  viewport?: HydrophoneViewport,
+  minGainFloor = 0
+): SpatialAudioSample {
+  if (!viewport) {
+    return {
+      pan: clamp((wx / WORLD_WIDTH) * 2 - 1, -0.85, 0.85),
+      gain: 1,
+    };
+  }
+  const rx = (wx - viewport.camX) / Math.max(80, viewport.visHalfW);
+  const ry = (wy - viewport.camY) / Math.max(60, viewport.visHalfH);
+  const pan = clamp(rx * 0.85, -0.92, 0.92);
+  const normDist = Math.hypot(rx, ry);
+  const focusBoost = 1 + clamp((viewport.zoom - 1) * 0.08, 0, 0.25);
+  const rawGain =
+    normDist <= 0.85
+      ? focusBoost
+      : focusBoost / (1 + (normDist - 0.85) * 1.45 * (0.75 + viewport.zoom * 0.35));
+  return {
+    pan,
+    gain: clamp(Math.max(minGainFloor, rawGain), 0, 1.25),
+  };
+}
+
+/**
+ * Compute normalized hydrothermal vent acoustic coupling [0..1] based on vent strength
+ * and distance from the microscope viewport focus.
+ */
+export function computeVentProximity(
+  vents: readonly HydrothermalVent[],
+  ventIntensity: number,
+  viewport?: HydrophoneViewport
+): number {
+  if (ventIntensity <= 0.01 || vents.length === 0) return 0;
+  let energy = 0;
+  for (let i = 0; i < vents.length; i++) {
+    const v = vents[i];
+    if (!viewport) {
+      energy += v.strength * 0.14;
+    } else {
+      const dx = v.x - viewport.camX;
+      const dy = v.y - viewport.camY;
+      const reach = Math.max(240, Math.hypot(viewport.visHalfW, viewport.visHalfH) * 0.85);
+      const distNorm = Math.hypot(dx, dy) / reach;
+      const proximity = 1 / (1 + distNorm * distNorm * 2.6);
+      energy += v.strength * proximity * (0.45 + clamp((viewport.zoom - 1) * 0.22, 0, 0.55));
+    }
+  }
+  return clamp(energy * ventIntensity * 0.65, 0, 1);
+}
 
 /**
  * Procedural Web Audio underwater hydrophone synthesizer with:
@@ -17,13 +88,17 @@ export class HydrophoneAudio {
   private analyser: AnalyserNode | null = null;
   private ambientFilter: BiquadFilterNode | null = null;
   private ambientGain: GainNode | null = null;
+  private ventFilter: BiquadFilterNode | null = null;
+  private ventGain: GainNode | null = null;
   private neuralOsc: OscillatorNode | null = null;
   private neuralGain: GainNode | null = null;
+  private neuralPanner: StereoPannerNode | null = null;
 
   private enabled = false;
   private lastChimeTime = 0;
   private lastMedusaTime = 0;
   private lastCourtshipTime = 0;
+  private lastEcologyTime = 0;
 
   // Pentatonic-just harmonic ratios (D minor / Dorian pelagic scale)
   private readonly scaleHz = [146.83, 174.61, 196.0, 220.0, 261.63, 293.66, 349.23, 392.0, 440.0, 523.25];
@@ -164,37 +239,75 @@ export class HydrophoneAudio {
     this.ambientFilter = filter;
     this.ambientGain = ambGain;
 
-    // Subtle specimen neural harmonic voice
+    // Warm hydrothermal vent sub-bass mineral simmer (scales smoothly when lens hovers over vents)
+    const ventFlt = ctx.createBiquadFilter();
+    ventFlt.type = 'bandpass';
+    ventFlt.frequency.value = 92;
+    ventFlt.Q.value = 1.65;
+
+    const vGain = ctx.createGain();
+    vGain.gain.value = 0.0001;
+
+    noise.connect(ventFlt);
+    ventFlt.connect(vGain);
+    vGain.connect(preMix);
+    this.ventFilter = ventFlt;
+    this.ventGain = vGain;
+
+    // Subtle specimen neural harmonic voice with camera-relative stereo panning
     const osc = ctx.createOscillator();
     osc.type = 'sine';
     osc.frequency.value = 293.66;
     const nGain = ctx.createGain();
     nGain.gain.value = 0.0001;
+    const nPan = ctx.createStereoPanner();
+    nPan.pan.value = 0;
     osc.connect(nGain);
-    nGain.connect(preMix);
-    nGain.connect(reverbIn);
+    nGain.connect(nPan);
+    nPan.connect(preMix);
+    nPan.connect(reverbIn);
     osc.start();
 
     this.neuralOsc = osc;
     this.neuralGain = nGain;
+    this.neuralPanner = nPan;
   }
 
-  /** Modulate underwater ambience and play harmonic responses to simulation events. */
-  update(meanFluidKE: number, events: readonly SimEvent[], inspected: Creature | null): void {
+  /** Modulate underwater ambience, vent simmer, and spatial harmonic responses to simulation events. */
+  update(
+    meanFluidKE: number,
+    events: readonly SimEvent[],
+    inspected: Creature | null,
+    viewport?: HydrophoneViewport,
+    vents: readonly HydrothermalVent[] = [],
+    ventIntensity = 1
+  ): void {
     if (!this.enabled || !this.ctx || !this.ambientFilter || !this.ambientGain) return;
     const now = this.ctx.currentTime;
 
+    const zoomNorm = viewport ? clamp((viewport.zoom - 1) / 3.6, 0, 1) : 0;
     const energyNorm = clamp(Math.sqrt(meanFluidKE) / 28, 0, 1.5);
-    this.ambientFilter.frequency.setTargetAtTime(140 + energyNorm * 420, now, 0.2);
-    this.ambientGain.gain.setTargetAtTime(0.16 + energyNorm * 0.16, now, 0.2);
+    // Zooming in slightly softens wide-tank rush while clarifying fine local acoustics
+    this.ambientFilter.frequency.setTargetAtTime(140 + energyNorm * 420 - zoomNorm * 35, now, 0.2);
+    this.ambientGain.gain.setTargetAtTime(0.16 + energyNorm * 0.16 - zoomNorm * 0.04, now, 0.2);
+
+    if (this.ventGain && this.ventFilter) {
+      const ventProx = computeVentProximity(vents, ventIntensity, viewport);
+      this.ventGain.gain.setTargetAtTime(0.0001 + ventProx * 0.22, now, 0.22);
+      this.ventFilter.frequency.setTargetAtTime(78 + ventProx * 56, now, 0.25);
+    }
 
     if (this.neuralOsc && this.neuralGain) {
       if (inspected) {
         const drive = clamp(inspected.swimDrive, 0, 1.5);
         const flash = clamp(inspected.biolumFlash, 0, 1);
         const baseFreq = 196 + (inspected.genome.hue / 360) * 180 + drive * 65;
+        const spatial = computeSpatialAudio(inspected.x, inspected.y, viewport, 0.25);
         this.neuralOsc.frequency.setTargetAtTime(baseFreq, now, 0.14);
-        this.neuralGain.gain.setTargetAtTime(0.012 + flash * 0.028, now, 0.12);
+        this.neuralGain.gain.setTargetAtTime((0.012 + flash * 0.028) * Math.min(1.15, spatial.gain), now, 0.12);
+        if (this.neuralPanner) {
+          this.neuralPanner.pan.setTargetAtTime(spatial.pan, now, 0.12);
+        }
       } else {
         this.neuralGain.gain.setTargetAtTime(0.0001, now, 0.18);
       }
@@ -202,23 +315,28 @@ export class HydrophoneAudio {
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
-      const pan = clamp((ev.x / WORLD_WIDTH) * 2 - 1, -0.85, 0.85);
+      const floor = ev.type === 'speciation' || ev.type === 'ecology' ? 0.35 : 0;
+      const spatial = computeSpatialAudio(ev.x, ev.y, viewport, floor);
+      if (spatial.gain < 0.09) continue;
 
       if (ev.type === 'speciation') {
-        this.playSpeciationChord(ev.hue, pan);
+        this.playSpeciationChord(ev.hue, spatial.pan, spatial.gain);
+      } else if (ev.type === 'ecology' && now - this.lastEcologyTime > 2.4) {
+        this.playEcologySwell(ev.hue, spatial.gain);
+        this.lastEcologyTime = now;
       } else if (ev.type === 'mutagen') {
-        this.playMutagenSweep(pan);
+        this.playMutagenSweep(spatial.pan, spatial.gain);
       } else if (ev.type === 'medusa' && now - this.lastMedusaTime > 0.35) {
-        this.playMedusaPulse(ev.hue, pan);
+        this.playMedusaPulse(ev.hue, spatial.pan, spatial.gain);
         this.lastMedusaTime = now;
       } else if (ev.type === 'predation' && now - this.lastChimeTime > 0.26) {
-        this.playPredationPulse(ev.intensity, pan);
+        this.playPredationPulse(ev.intensity * spatial.gain, spatial.pan);
         this.lastChimeTime = now;
       } else if (ev.type === 'courtship' && now - this.lastCourtshipTime > 0.9) {
-        this.playCourtshipInterval(ev.hue, pan);
+        this.playCourtshipInterval(ev.hue, spatial.pan, spatial.gain);
         this.lastCourtshipTime = now;
       } else if (ev.type === 'birth' && now - this.lastChimeTime > 0.42) {
-        this.playDropletChime(ev.hue, ev.intensity * 0.55, pan);
+        this.playDropletChime(ev.hue, ev.intensity * 0.55 * spatial.gain, spatial.pan);
         this.lastChimeTime = now;
       }
     }
@@ -263,7 +381,7 @@ export class HydrophoneAudio {
     osc.stop(now + 0.7);
   }
 
-  private playMedusaPulse(hue: number, pan: number): void {
+  private playMedusaPulse(hue: number, pan: number, gainScale = 1): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const base = 78 + (hue / 360) * 34;
@@ -275,7 +393,7 @@ export class HydrophoneAudio {
 
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.0001, now);
-    g.gain.linearRampToValueAtTime(0.065, now + 0.03);
+    g.gain.linearRampToValueAtTime(clamp(0.065 * gainScale, 0.008, 0.085), now + 0.03);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
 
     osc.connect(g);
@@ -284,7 +402,7 @@ export class HydrophoneAudio {
     osc.stop(now + 0.3);
   }
 
-  private playCourtshipInterval(hue: number, pan: number): void {
+  private playCourtshipInterval(hue: number, pan: number, gainScale = 1): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const idx = Math.floor((hue / 360) * 6) % 6;
@@ -300,7 +418,7 @@ export class HydrophoneAudio {
       const g = this.ctx.createGain();
       const start = now + i * 0.09;
       g.gain.setValueAtTime(0.0001, start);
-      g.gain.linearRampToValueAtTime(0.042, start + 0.05);
+      g.gain.linearRampToValueAtTime(clamp(0.042 * gainScale, 0.006, 0.055), start + 0.05);
       g.gain.exponentialRampToValueAtTime(0.0001, start + 0.95);
 
       osc.connect(g);
@@ -310,7 +428,32 @@ export class HydrophoneAudio {
     }
   }
 
-  private playSpeciationChord(hue: number, pan: number): void {
+  private playEcologySwell(hue: number, gainScale = 1): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const rootIdx = Math.floor((hue / 360) * 4) % 4;
+    const freqs = [this.scaleHz[rootIdx], this.scaleHz[rootIdx + 3], this.scaleHz[rootIdx + 5]];
+    const pans = [-0.35, 0, 0.35];
+
+    for (let i = 0; i < freqs.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = freqs[i];
+
+      const g = this.ctx.createGain();
+      const start = now + i * 0.08;
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(clamp(0.042 * gainScale, 0.01, 0.055), start + 0.28);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 2.1);
+
+      osc.connect(g);
+      this.routeWetDry(g, pans[i]);
+      osc.start(start);
+      osc.stop(start + 2.2);
+    }
+  }
+
+  private playSpeciationChord(hue: number, pan: number, gainScale = 1): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const rootIdx = Math.floor((hue / 360) * 5) % 5;
@@ -328,7 +471,7 @@ export class HydrophoneAudio {
       const g = this.ctx.createGain();
       const start = now + i * 0.055;
       g.gain.setValueAtTime(0.0001, start);
-      g.gain.linearRampToValueAtTime(0.068, start + 0.08);
+      g.gain.linearRampToValueAtTime(clamp(0.068 * gainScale, 0.015, 0.082), start + 0.08);
       g.gain.exponentialRampToValueAtTime(0.0001, start + 1.55);
 
       osc.connect(flt);
@@ -349,7 +492,7 @@ export class HydrophoneAudio {
 
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.0001, now);
-    g.gain.linearRampToValueAtTime(0.11 * clamp(intensity, 0.3, 1), now + 0.015);
+    g.gain.linearRampToValueAtTime(0.11 * clamp(intensity, 0.15, 1.1), now + 0.015);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
 
     osc.connect(g);
@@ -358,7 +501,7 @@ export class HydrophoneAudio {
     osc.stop(now + 0.25);
   }
 
-  private playMutagenSweep(pan: number): void {
+  private playMutagenSweep(pan: number, gainScale = 1): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -368,7 +511,7 @@ export class HydrophoneAudio {
 
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.0001, now);
-    g.gain.linearRampToValueAtTime(0.085, now + 0.04);
+    g.gain.linearRampToValueAtTime(clamp(0.085 * gainScale, 0.015, 0.1), now + 0.04);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.5);
 
     osc.connect(g);
