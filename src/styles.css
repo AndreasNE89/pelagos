@@ -1451,7 +1451,7 @@ input[type='range'] {
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  max-width: min(560px, calc(100vw - 32px));
+  max-width: min(464px, calc(100vw - 32px));
   background: rgba(11, 25, 36, 0.9);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
