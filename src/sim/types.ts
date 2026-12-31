@@ -130,6 +130,9 @@ export interface Creature {
   mateCooldown: number;
   mutagenGlow: number;
   damageFlash: number;
+  courtshipTargetId: number | null;
+  courtshipGlow: number;
+  draftingFactor: number;
 
   /** Live neural state buffers for simulation + real-time Inspector visualization */
   brainState: Float32Array;
@@ -190,7 +193,7 @@ export interface VisualPulse {
   maxRadius: number;
   hue: number;
   alpha: number;
-  kind: 'birth' | 'bite' | 'mutagen' | 'speciation' | 'death' | 'jetpulse';
+  kind: 'birth' | 'bite' | 'mutagen' | 'speciation' | 'death' | 'jetpulse' | 'courtship';
 }
 
 export interface Clade {
@@ -259,7 +262,7 @@ export interface WorldConfig {
 }
 
 export interface SimEvent {
-  type: 'birth' | 'speciation' | 'predation' | 'extinction' | 'mutagen' | 'medusa';
+  type: 'birth' | 'speciation' | 'predation' | 'extinction' | 'mutagen' | 'medusa' | 'courtship';
   x: number;
   y: number;
   hue: number;

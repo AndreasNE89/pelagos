@@ -23,6 +23,7 @@ export class HydrophoneAudio {
   private enabled = false;
   private lastChimeTime = 0;
   private lastMedusaTime = 0;
+  private lastCourtshipTime = 0;
 
   // Pentatonic-just harmonic ratios (D minor / Dorian pelagic scale)
   private readonly scaleHz = [146.83, 174.61, 196.0, 220.0, 261.63, 293.66, 349.23, 392.0, 440.0, 523.25];
@@ -213,6 +214,9 @@ export class HydrophoneAudio {
       } else if (ev.type === 'predation' && now - this.lastChimeTime > 0.26) {
         this.playPredationPulse(ev.intensity, pan);
         this.lastChimeTime = now;
+      } else if (ev.type === 'courtship' && now - this.lastCourtshipTime > 0.9) {
+        this.playCourtshipInterval(ev.hue, pan);
+        this.lastCourtshipTime = now;
       } else if (ev.type === 'birth' && now - this.lastChimeTime > 0.42) {
         this.playDropletChime(ev.hue, ev.intensity * 0.55, pan);
         this.lastChimeTime = now;
@@ -278,6 +282,32 @@ export class HydrophoneAudio {
     this.routeWetDry(g, pan);
     osc.start(now);
     osc.stop(now + 0.3);
+  }
+
+  private playCourtshipInterval(hue: number, pan: number): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const idx = Math.floor((hue / 360) * 6) % 6;
+    const root = this.scaleHz[idx] * 2;
+    const fifth = root * 1.498;
+    const notes = [root, fifth];
+
+    for (let i = 0; i < notes.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = notes[i];
+
+      const g = this.ctx.createGain();
+      const start = now + i * 0.09;
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(0.042, start + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 0.95);
+
+      osc.connect(g);
+      this.routeWetDry(g, pan);
+      osc.start(start);
+      osc.stop(start + 1.0);
+    }
   }
 
   private playSpeciationChord(hue: number, pan: number): void {

@@ -20,6 +20,11 @@ An ongoing autonomous engineering, scientific simulation, visual design, and aud
 
 ---
 
+## 2026-12-31 — Day 2: Conspecific Schooling, Bioluminescent Courtship & Slipstream Drafting
+- **Emergent schooling & slipstream hydrodynamics (`src/sim/types.ts`, `src/sim/world.ts`)**: Extended the existing spatial-hash neighbor loop (zero extra pass or allocations, zero genome/`PLG1:` breaking changes) with trophic-weighted conspecific cohesion/alignment that yields when fleeing predators, plus aligned slipstream drafting (`draftingFactor`) granting up to a 24% swim-energy discount behind moving conspecific leaders.
+- **Bioluminescent courtship locking (`src/sim/world.ts`, `src/render/organismRenderer.ts`, `src/audio/hydrophone.ts`)**: Mature compatible organisms within visual range now lock onto `courtshipTargetId`, steer toward one another, emit rhythmic photophore flashes and attractant `pheromoneA`, render gossamer curved courtship filaments with midpoint sparks and subtle double-ring `'courtship'` pulses (plus faint bow drafting arcs when zoomed in), and trigger a rate-limited just-intonation perfect fifth shimmer on the hydrophone.
+- **Verification**: Added 3 deterministic unit tests in `tests/world.test.ts` (courtship lock/event/approach, slipstream drafting energy savings, grazer heading alignment); 23/23 Vitest tests pass (`Medusa Drift` 1,100-tick benchmark 2,955 ms; 7-scenario suite 7,907 ms) and `npm run build` passes cleanly (56.85 kB gzipped).
+
 ## 2026-12-30 — Day 1 (Test Run): Simulation & Canvas2D Rendering Performance Pass
 - **Fused 4-scalar Navier-Stokes advection (`src/sim/fluid.ts`)**: Replaced four redundant per-cell semi-Lagrangian backtraces with a single fused `advectFourScalars()` pass across nutrients, pheromoneA, pheromoneB, and temperature.
 - **Single-lookup creature environment sampler (`src/sim/fluid.ts`, `src/sim/world.ts`)**: Added `sampleCreatureEnvironment()` so each organism computes bilinear grid weights once per tick instead of 12 separate grid lookups.

@@ -865,6 +865,8 @@ export class PelagosWorld {
     if (c.mateCooldown > 0) c.mateCooldown = Math.max(0, c.mateCooldown - dt);
     if (c.mutagenGlow > 0) c.mutagenGlow = Math.max(0, c.mutagenGlow - dt * 0.85);
     if (c.damageFlash > 0) c.damageFlash = Math.max(0, c.damageFlash - dt * 2.8);
+    if (c.courtshipGlow > 0) c.courtshipGlow = Math.max(0, c.courtshipGlow - dt * 0.9);
+    const prevCourtshipTarget = c.courtshipTargetId;
 
     const cosA = Math.cos(c.angle);
     const sinA = Math.sin(c.angle);
@@ -883,7 +885,15 @@ export class PelagosWorld {
     let rightThreat = 0;
     let sepX = 0;
     let sepY = 0;
+    let schoolCount = 0;
+    let schoolSumX = 0;
+    let schoolSumY = 0;
+    let alignSumX = 0;
+    let alignSumY = 0;
+    let maxDrafting = 0;
     let mateCandidate: Creature | null = null;
+    let courtshipCandidate: Creature | null = null;
+    let courtshipBestDist = Infinity;
 
     const sightR = g.eyeRange;
     const sightR2 = sightR * sightR;
@@ -929,10 +939,10 @@ export class PelagosWorld {
                 const forwardDot = dirX * cosA + dirY * sinA;
                 const sideDot = dirX * rightX + dirY * rightY;
                 const relAngle = Math.atan2(sideDot, forwardDot);
+                const sameSpecies = other.speciesId === c.speciesId;
 
                 if (Math.abs(relAngle) <= g.eyeFov) {
                   const proximity = (1 - dist / sightR) ** 1.25;
-                  const sameSpecies = other.speciesId === c.speciesId;
                   const preySuitability =
                     !sameSpecies &&
                     isPredatory &&
@@ -951,29 +961,60 @@ export class PelagosWorld {
                   }
                 }
 
+                // Conspecific schooling (cohesion + heading alignment) & slipstream drafting
+                if (sameSpecies) {
+                  const otherCos = Math.cos(other.angle);
+                  const otherSin = Math.sin(other.angle);
+                  const sameHeadingDot = otherCos * cosA + otherSin * sinA;
+
+                  if (dist > minDist * 1.1 && Math.abs(relAngle) <= Math.max(g.eyeFov, 1.9)) {
+                    schoolSumX += other.x;
+                    schoolSumY += other.y;
+                    alignSumX += otherCos;
+                    alignSumY += otherSin;
+                    schoolCount++;
+                  }
+
+                  if (
+                    other.swimDrive > 0.15 &&
+                    forwardDot > 0.55 &&
+                    sameHeadingDot > 0.62 &&
+                    dist >= minDist * 0.85 &&
+                    dist <= minDist + 68
+                  ) {
+                    const distNorm = clamp(1 - (dist - minDist) / 68, 0, 1);
+                    const draft =
+                      distNorm * ((forwardDot - 0.55) / 0.45) * ((sameHeadingDot - 0.62) / 0.38);
+                    if (draft > maxDrafting) maxDrafting = draft;
+                  }
+                }
+
                 // Predation contact check
                 if (
                   isPredatory &&
                   c.biteCooldown <= 0 &&
                   dist < minDist + 7.0 &&
                   forwardDot > 0.35 &&
-                  other.speciesId !== c.speciesId &&
+                  !sameSpecies &&
                   (g.trophic > other.genome.trophic + 0.1 || g.bodyScale > other.genome.bodyScale * 1.12)
                 ) {
                   this.executeBite(c, other);
                 }
 
-                // Sexual recombination check (same/close species)
+                // Bioluminescent courtship locking & sexual recombination check (same/close species)
                 if (
                   canReproduceReady &&
-                  mateCandidate === null &&
-                  dist < minDist + 14 &&
                   other.energy > other.genome.reproEnergy * 0.68 &&
                   other.mateCooldown <= 0 &&
                   other.age > 2.2 &&
-                  (other.speciesId === c.speciesId || geneticDistance(g, other.genome) < 0.48)
+                  (sameSpecies || geneticDistance(g, other.genome) < 0.48)
                 ) {
-                  mateCandidate = other;
+                  if (mateCandidate === null && dist < minDist + 14) {
+                    mateCandidate = other;
+                  } else if (dist < courtshipBestDist) {
+                    courtshipBestDist = dist;
+                    courtshipCandidate = other;
+                  }
                 }
               }
             }
@@ -1023,9 +1064,78 @@ export class PelagosWorld {
     const flashDrive = clamp((out[3] + 0.15) * 0.88, 0, 1);
     const secreteDrive = out[4];
 
+    c.draftingFactor = c.draftingFactor * 0.82 + clamp(maxDrafting, 0, 1) * 0.18;
+
+    // Derive gentle conspecific schooling & mutual courtship attraction (no new genome genes needed)
+    let socialTurn = 0;
+    let socialPushX = 0;
+    let socialPushY = 0;
+    const threatMag = leftThreat + rightThreat;
+    const sociality = clamp(1 - Math.max(0, g.trophic - 0.52) * 1.55, 0.2, 1.0);
+
+    if (schoolCount > 0 && threatMag < 0.45) {
+      const calm = 1 - threatMag * 1.8;
+      const weight = sociality * calm;
+      const invSc = 1 / schoolCount;
+      const toCx = schoolSumX * invSc - c.x;
+      const toCy = schoolSumY * invSc - c.y;
+      const cDist = Math.hypot(toCx, toCy);
+      if (cDist > 26) {
+        const cxDir = toCx / cDist;
+        const cyDir = toCy / cDist;
+        socialTurn += (cosA * cyDir - sinA * cxDir) * 0.72 * weight;
+        socialPushX += cxDir * 14 * weight;
+        socialPushY += cyDir * 14 * weight;
+      }
+      const alignMag = Math.hypot(alignSumX, alignSumY);
+      if (alignMag > 0.05) {
+        const axDir = alignSumX / alignMag;
+        const ayDir = alignSumY / alignMag;
+        socialTurn += (cosA * ayDir - sinA * axDir) * 1.15 * weight;
+      }
+    }
+
+    let nextCourtshipTarget: number | null = null;
+    if (courtshipCandidate !== null && threatMag < 0.45) {
+      nextCourtshipTarget = courtshipCandidate.id;
+      const cdx = courtshipCandidate.x - c.x;
+      const cdy = courtshipCandidate.y - c.y;
+      const cd = Math.hypot(cdx, cdy);
+      if (cd > 1) {
+        const invCd = 1 / cd;
+        socialTurn += (cosA * cdy - sinA * cdx) * invCd * 1.85;
+        socialPushX += cdx * invCd * 20;
+        socialPushY += cdy * invCd * 20;
+      }
+      c.courtshipGlow = Math.min(1, c.courtshipGlow + dt * 2.4);
+      if (prevCourtshipTarget !== nextCourtshipTarget && c.id < courtshipCandidate.id) {
+        const mx = (c.x + courtshipCandidate.x) * 0.5;
+        const my = (c.y + courtshipCandidate.y) * 0.5;
+        this.pushPulse(mx, my, 38, g.hue, 'courtship');
+        this.pendingEvents.push({
+          type: 'courtship',
+          x: mx,
+          y: my,
+          hue: g.hue,
+          intensity: 0.55,
+        });
+      }
+    }
+    c.courtshipTargetId = nextCourtshipTarget;
+
     c.swimDrive = thrustDrive + burstDrive * 0.65;
     c.turnDrive = turnDrive;
-    c.biolumFlash = c.biolumFlash * 0.84 + flashDrive * g.photophore * 0.16;
+    const courtshipShimmer =
+      nextCourtshipTarget !== null
+        ? 0.42 + 0.36 * Math.abs(Math.sin(c.phase * 1.6))
+        : 0;
+    c.biolumFlash = Math.min(
+      1,
+      Math.max(c.biolumFlash * 0.84 + flashDrive * g.photophore * 0.16, courtshipShimmer * c.courtshipGlow)
+    );
+    if (nextCourtshipTarget !== null && this.tick % 4 === (c.id & 3)) {
+      this.fluid.addPheromoneA(c.x, c.y, 0.09, 18);
+    }
 
     // Advance CPG oscillator phase
     c.phase += dt * g.cpgFreq * (0.72 + 0.85 * thrustDrive + 0.85 * burstDrive) * Math.PI * 2;
@@ -1058,7 +1168,7 @@ export class PelagosWorld {
 
     // Steering torque (cilia & nimble compact bodies turn much sharper)
     const turnAgility = (2.1 + g.ciliaDensity * 2.9) / (0.65 + g.bodyScale * 0.45);
-    c.angularVel += (turnDrive * turnAgility * 6.5 + localCurl * 0.42) * dt;
+    c.angularVel += (turnDrive * turnAgility * 6.5 + socialTurn * turnAgility * 0.95 + localCurl * 0.42) * dt;
     c.angularVel *= Math.exp(-5.4 * dt);
     c.angle = wrapAngle(c.angle + c.angularVel * dt);
 
@@ -1098,8 +1208,8 @@ export class PelagosWorld {
       c.angle = wrapAngle(c.angle + crossWall * 3.1 * wMag * dt);
     }
 
-    c.vx += (newCos * thrustAccel + sepX) * dt;
-    c.vy += (newSin * thrustAccel + sepY) * dt;
+    c.vx += (newCos * thrustAccel + sepX + socialPushX) * dt;
+    c.vy += (newSin * thrustAccel + sepY + socialPushY) * dt;
 
     // Anisotropic hydrodynamic drag against local Navier-Stokes fluid velocity
     const relVx = c.vx - env.vx;
@@ -1248,7 +1358,10 @@ export class PelagosWorld {
         g.brain.hiddenCount * 0.075 +
         g.photophore * flashDrive * 0.32) *
       (1 + crowding * 1.25);
-    const swimCost = (thrustDrive * 0.92 + burstDrive * 3.2) * (0.55 + g.bodyScale * 0.45);
+    const swimCost =
+      (thrustDrive * 0.92 + burstDrive * 3.2) *
+      (0.55 + g.bodyScale * 0.45) *
+      (1 - c.draftingFactor * 0.24);
 
     // Thermal mismatch penalty
     const thermalDelta = Math.abs(env.temp - g.preferredTemp) / Math.max(0.12, g.tempTolerance);
@@ -1354,6 +1467,10 @@ export class PelagosWorld {
       child.energy = clamp(shareA + shareB, 25, child.maxEnergy);
       parentA.mateCooldown = predCooldown;
       parentB.mateCooldown = parentB.genome.trophic > 0.65 ? 5.2 : 3.4;
+      parentA.courtshipTargetId = null;
+      parentA.courtshipGlow = 0;
+      parentB.courtshipTargetId = null;
+      parentB.courtshipGlow = 0;
       parentA.offspringCount++;
       parentB.offspringCount++;
     } else {
@@ -1441,6 +1558,9 @@ export class PelagosWorld {
       mateCooldown: 2.0,
       mutagenGlow: 0,
       damageFlash: 0,
+      courtshipTargetId: null,
+      courtshipGlow: 0,
+      draftingFactor: 0,
       brainState: new Float32Array(genome.brain.hiddenCount),
       lastInputs: new Float32Array(BRAIN_INPUTS),
       lastOutputs: new Float32Array(BRAIN_OUTPUTS),

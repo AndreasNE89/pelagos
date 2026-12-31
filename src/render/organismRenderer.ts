@@ -39,6 +39,7 @@ export class OrganismRenderer {
   private dpr = 1;
   private motes: PlanktonMote[] = [];
   private tmpVel = { x: 0, y: 0 };
+  private creatureById: Map<number, Creature> = new Map();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -112,6 +113,9 @@ export class OrganismRenderer {
       this.drawMotionTrails(ctx, world, visMinX, visMaxX, visMinY, visMaxY);
     }
 
+    // 3c. Gossamer bioluminescent courtship filaments connecting compatible courting pairs
+    this.drawCourtshipLinks(ctx, world, visMinX, visMaxX, visMinY, visMaxY);
+
     // 4. All visible articulated organisms (gradient-free fast tank mode except zoomed/selected specimens!)
     let selected: Creature | null = null;
     const highlightSp = overlay.highlightSpeciesId;
@@ -142,6 +146,17 @@ export class OrganismRenderer {
         neuralPulse,
         fastTankMode: useFastTank && !isSelected,
       });
+
+      if (camera.zoom >= 1.25 && c.draftingFactor > 0.25) {
+        const bowR = 12 * c.genome.bodyScale;
+        ctx.save();
+        ctx.strokeStyle = `rgba(156, 236, 232, ${(c.draftingFactor * 0.42).toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.8, 1.3 / camera.zoom);
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, bowR, c.angle - 0.72, c.angle + 0.72);
+        ctx.stroke();
+        ctx.restore();
+      }
 
       if (highlightSp !== null && c.speciesId === highlightSp) {
         ctx.save();
@@ -373,6 +388,80 @@ export class OrganismRenderer {
     }
   }
 
+  private drawCourtshipLinks(
+    ctx: CanvasRenderingContext2D,
+    world: PelagosWorld,
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number
+  ): void {
+    const creatures = world.creatures;
+    let hasCourting = false;
+    for (let i = 0; i < creatures.length; i++) {
+      const c = creatures[i];
+      if (c.courtshipTargetId !== null && c.courtshipGlow > 0.12) {
+        hasCourting = true;
+        break;
+      }
+    }
+    if (!hasCourting) return;
+
+    this.creatureById.clear();
+    for (let i = 0; i < creatures.length; i++) {
+      this.creatureById.set(creatures[i].id, creatures[i]);
+    }
+
+    const t = world.simTime;
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let i = 0; i < creatures.length; i++) {
+      const c = creatures[i];
+      if (c.courtshipTargetId === null || c.courtshipGlow <= 0.12) continue;
+      const partner = this.creatureById.get(c.courtshipTargetId);
+      if (!partner) continue;
+      // Avoid double-drawing mutual locks
+      if (partner.courtshipTargetId === c.id && c.id > partner.id) continue;
+      if (
+        (c.x < minX && partner.x < minX) ||
+        (c.x > maxX && partner.x > maxX) ||
+        (c.y < minY && partner.y < minY) ||
+        (c.y > maxY && partner.y > maxY)
+      ) {
+        continue;
+      }
+
+      const dx = partner.x - c.x;
+      const dy = partner.y - c.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1 || dist > 260) continue;
+
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const bow = Math.sin(t * 2.8 + c.id * 0.7) * Math.min(20, dist * 0.18);
+      const mx = (c.x + partner.x) * 0.5 + nx * bow;
+      const my = (c.y + partner.y) * 0.5 + ny * bow;
+      const distFade = Math.max(0, 1 - dist / 260);
+      const glow = Math.min(1, Math.max(c.courtshipGlow, partner.courtshipGlow)) * distFade;
+      const hue = Math.round((c.genome.hue + partner.genome.hue) * 0.5);
+
+      ctx.strokeStyle = `hsla(${hue}, 86%, 78%, ${(glow * 0.34).toFixed(3)})`;
+      ctx.lineWidth = 1.2 + glow * 0.9;
+      ctx.setLineDash([4, 5]);
+      ctx.beginPath();
+      ctx.moveTo(c.x, c.y);
+      ctx.quadraticCurveTo(mx, my, partner.x, partner.y);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.fillStyle = `hsla(${hue}, 92%, 86%, ${(glow * 0.62).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.8 + glow * 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
   private drawPulses(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {
     ctx.save();
     for (let i = 0; i < world.pulses.length; i++) {
@@ -401,6 +490,18 @@ export class OrganismRenderer {
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (p.kind === 'courtship') {
+        ctx.strokeStyle = `hsla(${p.hue}, 88%, 82%, ${(alpha * 0.55).toFixed(3)})`;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = `hsla(${p.hue}, 88%, 88%, ${(alpha * 0.38).toFixed(3)})`;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius * 0.62, 0, Math.PI * 2);
         ctx.stroke();
       } else {
         ctx.strokeStyle = `hsla(${p.hue}, 74%, 76%, ${(alpha * 0.55).toFixed(3)})`;

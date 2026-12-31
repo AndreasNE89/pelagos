@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { PelagosWorld } from '../src/sim/world';
 import { SCENARIOS, getScenarioById } from '../src/sim/scenarios';
+import { createArchetypeGenome } from '../src/sim/genome';
+import { PRNG } from '../src/sim/prng';
+
+function createTestGenome() {
+  return createArchetypeGenome('grazer', new PRNG(20261231));
+}
 
 describe('PelagosWorld Simulation & Evolution', () => {
   it('runs deterministically from identical seeds', () => {
@@ -146,5 +152,140 @@ describe('PelagosWorld Simulation & Evolution', () => {
       expect(stillAlive.trailHead).toBeGreaterThanOrEqual(0);
       expect(stillAlive.trailHead).toBeLessThan(18);
     }
+  });
+
+  it('locks compatible mature conspecifics into bioluminescent courtship and emits courtship events', () => {
+    const world = new PelagosWorld(12345);
+    world.config.currentProfile = 'none';
+    world.config.ventIntensity = 0;
+    world.config.sunlight = 0.8;
+
+    const base = createTestGenome();
+    const a = world.spawnGenome(base, 720, 450)!;
+    const b = world.spawnGenome(base, 800, 450)!;
+    expect(a).not.toBeNull();
+    expect(b).not.toBeNull();
+    b.speciesId = a.speciesId;
+    a.angle = 0;
+    b.angle = Math.PI;
+    a.genome.eyeRange = 180;
+    b.genome.eyeRange = 180;
+    a.age = 5;
+    b.age = 5;
+    a.mateCooldown = 0;
+    b.mateCooldown = 0;
+    a.energy = a.genome.reproEnergy * 0.9;
+    b.energy = b.genome.reproEnergy * 0.9;
+    world.drainEvents();
+
+    const startDist = Math.hypot(b.x - a.x, b.y - a.y);
+    let sawCourtshipEvent = false;
+    let sawLock = false;
+    for (let t = 0; t < 18; t++) {
+      world.step();
+      if (world.creatures.some((c) => c.courtshipTargetId !== null && c.courtshipGlow > 0.05)) {
+        sawLock = true;
+      }
+      if (world.drainEvents().some((e) => e.type === 'courtship')) {
+        sawCourtshipEvent = true;
+      }
+    }
+
+    const afterA = world.getCreatureById(a.id);
+    const afterB = world.getCreatureById(b.id);
+    expect(sawLock).toBe(true);
+    expect(sawCourtshipEvent).toBe(true);
+    if (afterA && afterB) {
+      expect(Math.hypot(afterB.x - afterA.x, afterB.y - afterA.y)).toBeLessThan(startDist);
+      expect(Math.max(afterA.biolumFlash, afterB.biolumFlash)).toBeGreaterThan(0.2);
+    }
+  });
+
+  it('grants hydrodynamic slipstream drafting when swimming aligned behind a conspecific leader', () => {
+    const world = new PelagosWorld(54321);
+    world.config.currentProfile = 'none';
+    world.config.ventIntensity = 0;
+    world.config.sunlight = 0;
+
+    const base = createTestGenome();
+    base.brain.wOut.fill(0);
+    base.brain.bOut.fill(0);
+    base.brain.bOut[0] = 0.8; // steady forward drive
+    base.ciliaDensity = 0.5;
+    base.trophic = 0.1;
+
+    const leader = world.spawnGenome(base, 760, 450)!;
+    const drafter = world.spawnGenome(base, 718, 450)!;
+    drafter.speciesId = leader.speciesId;
+    leader.angle = 0;
+    drafter.angle = 0;
+    leader.swimDrive = 0.8;
+    drafter.swimDrive = 0.8;
+    // Prevent mating/courtship interference so test isolates drafting cleanly
+    leader.mateCooldown = 10;
+    drafter.mateCooldown = 10;
+    leader.energy = 80;
+    drafter.energy = 80;
+
+    // Reference isolated swimmer with identical genome
+    const solo = world.spawnGenome(base, 250, 200)!;
+    solo.angle = 0;
+    solo.swimDrive = 0.8;
+    solo.mateCooldown = 10;
+    solo.energy = 80;
+
+    for (let t = 0; t < 15; t++) {
+      // Hold leader and drafter in formation while testing slipstream energy discount
+      leader.x = 760;
+      leader.y = 450;
+      leader.angle = 0;
+      drafter.x = 718;
+      drafter.y = 450;
+      drafter.angle = 0;
+      solo.x = 250;
+      solo.y = 200;
+      solo.angle = 0;
+      world.step();
+    }
+
+    expect(drafter.draftingFactor).toBeGreaterThan(0.35);
+    expect(solo.draftingFactor).toBeCloseTo(0, 4);
+    expect(drafter.energy).toBeGreaterThan(solo.energy);
+  });
+
+  it('aligns headings of nearby same-species grazers into loose schools', () => {
+    const world = new PelagosWorld(99999);
+    world.config.currentProfile = 'none';
+    world.config.ventIntensity = 0;
+    world.config.sunlight = 0.5;
+
+    const base = createTestGenome();
+    base.brain.wOut.fill(0);
+    base.brain.bOut.fill(0);
+    base.brain.bOut[0] = 0.2;
+    base.eyeRange = 180;
+    base.trophic = 0.08;
+
+    const follower = world.spawnGenome(base, 720, 450)!;
+    follower.angle = 0.9; // angled significantly away from leaders (angle = 0)
+    follower.mateCooldown = 20;
+
+    const leaderA = world.spawnGenome(base, 790, 440)!;
+    const leaderB = world.spawnGenome(base, 795, 465)!;
+    leaderA.speciesId = follower.speciesId;
+    leaderB.speciesId = follower.speciesId;
+    leaderA.angle = 0;
+    leaderB.angle = 0;
+    leaderA.mateCooldown = 20;
+    leaderB.mateCooldown = 20;
+
+    const initialAngleErr = Math.abs(follower.angle);
+    for (let t = 0; t < 12; t++) {
+      leaderA.angle = 0;
+      leaderB.angle = 0;
+      world.step();
+    }
+
+    expect(Math.abs(follower.angle)).toBeLessThan(initialAngleErr);
   });
 });
