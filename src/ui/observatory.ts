@@ -1,5 +1,11 @@
-import { Clade, Genome, SavedSpecimen } from '../sim/types';
-import { PelagosWorld } from '../sim/world';
+import {
+  Clade,
+  Genome,
+  SavedSpecimen,
+  SimPerfStats,
+  WorldConfig,
+} from '../sim/types';
+import { ObservatoryPacket } from '../sim/framePacker';
 import { SCENARIOS } from '../sim/scenarios';
 import { crossoverGenome, decodeDNA, getBodyPlanKind, mutateGenome } from '../sim/genome';
 import { renderSpecimenPortrait } from '../render/portrait';
@@ -25,13 +31,15 @@ export interface ObservatoryCallbacks {
   onDeleteSpecimen: (id: string) => void;
   onImportDNA: (dnaCode: string) => { ok: boolean; error?: string };
   onSpliceRelease: (genome: Genome, label: string) => void;
-  onConfigChanged: () => void;
+  onConfigPatch: (patch: Partial<WorldConfig>) => void;
+  onRestoreEpoch: (epochIndex: number) => void;
 }
 
 /**
  * Collapsible Evolutionary Observatory Drawer.
- * Houses the live Phylogenetic Cladogram, Trophic & Trait-Drift Telemetry charts,
- * persistent Specimen Jar + Two-Parent Genetic Splicer, and Wet-Lab Environment Controls + Field Notes.
+ * Houses the live Phylogenetic Cladogram & Fossil Museum, Trophic/Trait Telemetry,
+ * Engine Performance HUD, Biosphere Time Machine, Live Food-Web & Mutualism readout,
+ * Specimen Jar + Genetic Splicer, Evolutionary Lab Challenges, and Field Notes.
  */
 export class ObservatoryDrawer {
   readonly root: HTMLElement;
@@ -48,6 +56,7 @@ export class ObservatoryDrawer {
   private spliceParentA: string | null = null;
   private spliceParentB: string | null = null;
   private lastRenderTick = -1;
+  private lastRenderedObsRef: ObservatoryPacket | null = null;
   private jarDirty = true;
   private cladogramBuilt = false;
   private cladeRowMap: Map<number, SVGGElement> = new Map();
@@ -55,7 +64,10 @@ export class ObservatoryDrawer {
   private labBuilt = false;
   private telemetryBuilt = false;
   private pointerDownInBody = false;
-  private lastWorldRef: PelagosWorld | null = null;
+  private scrubbedEpochIndex: number | null = null;
+  private lastObsRef: ObservatoryPacket | null = null;
+  private lastPerfRef: SimPerfStats = { fps: 60, simMsPerTick: 0.6, mode: 'worker', pendingFrames: 0 };
+  private lastJarRef: readonly SavedSpecimen[] = [];
 
   constructor(callbacks: ObservatoryCallbacks) {
     this.callbacks = callbacks;
@@ -93,6 +105,9 @@ export class ObservatoryDrawer {
       this.tabButtons.set(tab, btn);
       btn.addEventListener('click', () => {
         this.setTab(tab);
+        if (this.lastObsRef) {
+          this.renderActiveTab(this.lastObsRef, this.lastPerfRef, this.lastJarRef, true);
+        }
       });
     });
   }
@@ -102,6 +117,7 @@ export class ObservatoryDrawer {
     this.root.classList.toggle('hidden', !open);
     if (open) {
       this.lastRenderTick = -1;
+      this.lastRenderedObsRef = null;
       this.jarDirty = true;
     }
   }
@@ -117,12 +133,14 @@ export class ObservatoryDrawer {
     });
     this.bodyEl.scrollTop = 0;
     this.lastRenderTick = -1;
+    this.lastRenderedObsRef = null;
     this.jarDirty = true;
     this.cladogramBuilt = false;
     this.cladeRowMap.clear();
     this.lastMonographKey = '';
     this.labBuilt = false;
     this.telemetryBuilt = false;
+    this.scrubbedEpochIndex = null;
   }
 
   markJarDirty(): void {
@@ -131,46 +149,93 @@ export class ObservatoryDrawer {
 
   markLabDirty(): void {
     this.labBuilt = false;
+    this.lastRenderedObsRef = null;
+    this.scrubbedEpochIndex = null;
   }
 
-  update(world: PelagosWorld, jar: readonly SavedSpecimen[], force = false): void {
+  update(
+    obs: ObservatoryPacket,
+    perf: SimPerfStats,
+    jar: readonly SavedSpecimen[],
+    force = false
+  ): void {
+    this.lastObsRef = obs;
+    this.lastPerfRef = perf;
+    this.lastJarRef = jar;
     if (!this.isOpen) return;
+    this.renderActiveTab(obs, perf, jar, force);
+  }
 
+  private renderActiveTab(
+    obs: ObservatoryPacket,
+    perf: SimPerfStats,
+    jar: readonly SavedSpecimen[] | null,
+    force: boolean
+  ): void {
+    const isFreshObs = obs !== this.lastRenderedObsRef;
     if (this.activeTab === 'cladogram') {
-      if (force || (!this.pointerDownInBody && (world.tick - this.lastRenderTick >= 30 || this.lastRenderTick < 0))) {
-        this.renderCladogram(world);
-        this.lastRenderTick = world.tick;
+      if (
+        force ||
+        !this.cladogramBuilt ||
+        (!this.pointerDownInBody && (isFreshObs || Math.abs(obs.tick - this.lastRenderTick) >= 20 || this.lastRenderTick < 0))
+      ) {
+        this.renderCladogram(obs);
+        this.lastRenderTick = obs.tick;
+        this.lastRenderedObsRef = obs;
       }
     } else if (this.activeTab === 'telemetry') {
-      if (force || !this.telemetryBuilt || world.tick - this.lastRenderTick >= 25 || this.lastRenderTick < 0) {
-        this.renderTelemetry(world);
-        this.lastRenderTick = world.tick;
+      if (
+        force ||
+        !this.telemetryBuilt ||
+        isFreshObs ||
+        Math.abs(obs.tick - this.lastRenderTick) >= 20 ||
+        this.lastRenderTick < 0
+      ) {
+        this.renderTelemetry(obs, perf);
+        this.lastRenderTick = obs.tick;
+        this.lastRenderedObsRef = obs;
+      } else {
+        // Keep live FPS / Worker performance strip fresh even while paused or between telemetry samples
+        this.updatePerfStripOnly(perf);
       }
     } else if (this.activeTab === 'jar') {
-      if (force || this.jarDirty) {
+      if (jar && (force || this.jarDirty)) {
         this.renderJar(jar);
         this.jarDirty = false;
       }
     } else if (this.activeTab === 'lab') {
       if (force || !this.labBuilt) {
-        this.renderLab(world);
+        this.renderLab(obs);
         this.labBuilt = true;
-        this.lastRenderTick = world.tick;
-      } else if (world.tick - this.lastRenderTick >= 30) {
-        this.updateFieldNotesOnly(world);
-        this.lastRenderTick = world.tick;
+        this.lastRenderTick = obs.tick;
+        this.lastRenderedObsRef = obs;
+      } else if (isFreshObs || Math.abs(obs.tick - this.lastRenderTick) >= 20) {
+        this.updateChallengesOnly(obs);
+        this.updateFieldNotesOnly(obs);
+        this.lastRenderTick = obs.tick;
+        this.lastRenderedObsRef = obs;
       }
     }
   }
 
   /** Persistent-shell interactive phylogenetic tree SVG + Fossil Monograph Card (zero live DOM thrashing). */
-  private renderCladogram(world: PelagosWorld): void {
-    this.lastWorldRef = world;
-    const allClades = world.taxonomy.getAllClades();
-    const living = world.taxonomy.getLivingClades();
-    const fossils = world.taxonomy.getFossilClades();
+  private renderCladogram(obs: ObservatoryPacket): void {
+    const allClades = obs.clades;
+    const cladeMap = new Map<number, Clade>();
+    const living: Clade[] = [];
+    const fossils: Clade[] = [];
+    for (let i = 0; i < allClades.length; i++) {
+      const c = allClades[i];
+      cladeMap.set(c.id, c);
+      if (c.livingCount > 0) living.push(c);
+      else if (c.extinctTick !== null && (c.peakPopulation >= 3 || c.parentId === null)) {
+        fossils.push(c);
+      }
+    }
+    living.sort((a, b) => b.livingCount - a.livingCount);
+    fossils.sort((a, b) => b.peakPopulation - a.peakPopulation || (b.extinctTick ?? 0) - (a.extinctTick ?? 0));
 
-    if (this.selectedCladeId !== null && !world.taxonomy.clades.has(this.selectedCladeId)) {
+    if (this.selectedCladeId !== null && !cladeMap.has(this.selectedCladeId)) {
       this.selectedCladeId = null;
     }
 
@@ -200,26 +265,24 @@ export class ObservatoryDrawer {
         <p class="obs-caption" data-cl="hint">Click any living or extinct clade to inspect its founder monograph, highlight members, or revive fossil DNA.</p>
       `;
 
-      // Stable event listeners attached ONCE so live refreshes never drop clicks or focus!
       this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-cfilter]').forEach((btn) => {
         btn.addEventListener('click', () => {
           this.cladeFilter = btn.dataset.cfilter as CladeFilter;
-          if (this.lastWorldRef) this.renderCladogram(this.lastWorldRef);
+          if (this.lastObsRef) this.renderCladogram(this.lastObsRef);
         });
       });
 
       this.bodyEl.querySelector('[data-act="toggle-eph"]')?.addEventListener('click', () => {
         this.showExtinctEphemeral = !this.showExtinctEphemeral;
-        if (this.lastWorldRef) this.renderCladogram(this.lastWorldRef);
+        if (this.lastObsRef) this.renderCladogram(this.lastObsRef);
       });
 
-      // Delegated row click on stable .cladogram-wrap container
       this.bodyEl.querySelector<HTMLElement>('[data-cl="wrap"]')?.addEventListener('click', (e) => {
         const row = (e.target as Element).closest<SVGGElement>('.clade-row');
-        if (!row || !this.lastWorldRef) return;
-        const w = this.lastWorldRef;
+        if (!row || !this.lastObsRef) return;
+        const curObs = this.lastObsRef;
         const spId = Number(row.dataset.species);
-        const clade = w.taxonomy.clades.get(spId);
+        const clade = curObs.clades.find((c) => c.id === spId);
         if (this.selectedCladeId === spId) {
           this.selectedCladeId = null;
           this.highlightedSpeciesId = null;
@@ -229,22 +292,23 @@ export class ObservatoryDrawer {
         }
         this.callbacks.onHighlightSpecies(this.highlightedSpeciesId);
         this.lastMonographKey = '';
-        this.renderCladogram(w);
+        this.renderCladogram(curObs);
       });
 
-      // Delegated monograph button clicks on stable slot
       this.bodyEl.querySelector<HTMLElement>('[data-cl="monograph"]')?.addEventListener('click', (e) => {
         const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-act]');
-        if (!btn || !this.lastWorldRef) return;
-        const w = this.lastWorldRef;
-        const selected = this.selectedCladeId !== null ? w.taxonomy.clades.get(this.selectedCladeId) ?? null : null;
+        if (!btn || !this.lastObsRef) return;
+        const curObs = this.lastObsRef;
+        const selected =
+          this.selectedCladeId !== null
+            ? curObs.clades.find((c) => c.id === this.selectedCladeId) ?? null
+            : null;
         const act = btn.dataset.act;
         if (act === 'clade-locate' && selected && selected.livingCount > 0) {
           this.callbacks.onFocusSpeciesMember(selected.id);
         } else if (act === 'clade-revive' && selected) {
           this.callbacks.onReviveClade(selected.id);
           this.lastMonographKey = '';
-          this.renderCladogram(w);
         } else if (act === 'clade-collect' && selected) {
           this.callbacks.onCollectClade(selected);
         } else if (act === 'clade-sculpt' && selected) {
@@ -254,7 +318,7 @@ export class ObservatoryDrawer {
           this.highlightedSpeciesId = null;
           this.callbacks.onHighlightSpecies(null);
           this.lastMonographKey = '';
-          this.renderCladogram(w);
+          this.renderCladogram(curObs);
         }
       });
 
@@ -262,7 +326,6 @@ export class ObservatoryDrawer {
       this.lastMonographKey = '';
     }
 
-    // Keep clades according to active filter while retaining tree connectivity when viewing 'all'
     const keepIds = new Set<number>();
     if (this.cladeFilter === 'living') {
       for (const c of living) keepIds.add(c.id);
@@ -275,7 +338,7 @@ export class ObservatoryDrawer {
           let pid = c.parentId;
           while (pid !== null && !keepIds.has(pid)) {
             keepIds.add(pid);
-            pid = world.taxonomy.clades.get(pid)?.parentId ?? null;
+            pid = cladeMap.get(pid)?.parentId ?? null;
           }
         }
       }
@@ -283,13 +346,12 @@ export class ObservatoryDrawer {
     const clades = allClades.filter((c) => keepIds.has(c.id));
     const hiddenCount = this.cladeFilter === 'all' ? allClades.length - clades.length : 0;
 
-    // Update persistent counters & filter button states in-place
     const elLiv = this.bodyEl.querySelector('[data-cl="living"]');
     const elFos = this.bodyEl.querySelector('[data-cl="fossils"]');
     const elGen = this.bodyEl.querySelector('[data-cl="gen"]');
     if (elLiv) elLiv.textContent = `${living.length}`;
     if (elFos) elFos.textContent = `${fossils.length}`;
-    if (elGen) elGen.textContent = `${world.maxGeneration}`;
+    if (elGen) elGen.textContent = `${obs.maxGeneration}`;
 
     this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-cfilter]').forEach((btn) => {
       const f = btn.dataset.cfilter as CladeFilter;
@@ -305,7 +367,6 @@ export class ObservatoryDrawer {
       }
     }
 
-    // Build parent -> children map with living clades prioritized near the top of each subtree
     const childrenMap = new Map<number | null, Clade[]>();
     for (const c of clades) {
       const pid = c.parentId !== null && keepIds.has(c.parentId) ? c.parentId : null;
@@ -322,7 +383,6 @@ export class ObservatoryDrawer {
       });
     }
 
-    // Assign vertical row order via depth-first traversal
     const ordered: Array<{ clade: Clade; depth: number; row: number }> = [];
     let rowIdx = 0;
     const visit = (parentId: number | null, depth: number) => {
@@ -335,7 +395,7 @@ export class ObservatoryDrawer {
     };
     visit(null, 0);
 
-    const maxTick = Math.max(240, world.tick);
+    const maxTick = Math.max(240, obs.tick);
     const svgW = 374;
     const rowH = 26;
     const svgH = Math.max(150, ordered.length * rowH + 28);
@@ -383,7 +443,7 @@ export class ObservatoryDrawer {
       const c = item.clade;
       activeRowIds.add(c.id);
       const pos = posMap.get(c.id)!;
-      const endTick = c.extinctTick ?? world.tick;
+      const endTick = c.extinctTick ?? obs.tick;
       const endX = leftPad + Math.max(pos.x - leftPad + 14, (endTick / maxTick) * timelineW);
       const isLiving = c.livingCount > 0;
       const isSelected = this.selectedCladeId === c.id;
@@ -412,7 +472,6 @@ export class ObservatoryDrawer {
         }" />`
       );
 
-      // Keyed SVG row reconciliation: update existing <g class="clade-row"> in-place so clicks & focus never drop!
       if (nodesLayer) {
         let g = this.cladeRowMap.get(c.id);
         if (!g) {
@@ -513,7 +572,7 @@ export class ObservatoryDrawer {
       }
     }
 
-    const selectedClade = this.selectedCladeId !== null ? world.taxonomy.clades.get(this.selectedCladeId) ?? null : null;
+    const selectedClade = this.selectedCladeId !== null ? cladeMap.get(this.selectedCladeId) ?? null : null;
     const monoSlot = this.bodyEl.querySelector<HTMLElement>('[data-cl="monograph"]');
     const hintEl = this.bodyEl.querySelector<HTMLElement>('[data-cl="hint"]');
     if (hintEl) hintEl.classList.toggle('hidden', selectedClade !== null);
@@ -523,7 +582,7 @@ export class ObservatoryDrawer {
       : 'none';
     if (monoSlot && monoKey !== this.lastMonographKey) {
       this.lastMonographKey = monoKey;
-      monoSlot.innerHTML = selectedClade ? this.renderCladeMonographHtml(selectedClade, world) : '';
+      monoSlot.innerHTML = selectedClade ? this.renderCladeMonographHtml(selectedClade, obs, cladeMap) : '';
       if (selectedClade) {
         const cv = monoSlot.querySelector<HTMLCanvasElement>('[data-ref="clade-portrait"]');
         if (cv) renderSpecimenPortrait(cv, selectedClade.founderGenome, 0.9);
@@ -531,12 +590,16 @@ export class ObservatoryDrawer {
     }
   }
 
-  private renderCladeMonographHtml(c: Clade, world: PelagosWorld): string {
+  private renderCladeMonographHtml(
+    c: Clade,
+    obs: ObservatoryPacket,
+    cladeMap: Map<number, Clade>
+  ): string {
     const isLiving = c.livingCount > 0;
     const plan = getBodyPlanKind(c.founderGenome.bodyPlan);
     const planLabel = plan === 'medusa' ? 'Medusa' : plan === 'pteropod' ? 'Winged ray' : 'Polychaete';
-    const parent = c.parentId !== null ? world.taxonomy.clades.get(c.parentId) : null;
-    const spanSec = Math.max(1, Math.round(((c.extinctTick ?? world.tick) - c.bornTick) / 30));
+    const parent = c.parentId !== null ? cladeMap.get(c.parentId) ?? null : null;
+    const spanSec = Math.max(1, Math.round(((c.extinctTick ?? obs.tick) - c.bornTick) / 30));
     const optC = Math.round(4 + c.founderGenome.preferredTemp * 44);
     const badgeClass = isLiving ? 'living' : 'fossil';
     const badgeText = isLiving
@@ -573,9 +636,9 @@ export class ObservatoryDrawer {
     `;
   }
 
-  /** Real-time multi-series ecological and trait-evolution telemetry plots + in-place Living World Records (zero scroll/click reset!). */
-  private renderTelemetry(world: PelagosWorld): void {
-    const pts = world.telemetry;
+  /** Real-time telemetry charts, Engine Performance strip, Time Machine, Food-Web, and Living Records. */
+  private renderTelemetry(obs: ObservatoryPacket, perf: SimPerfStats): void {
+    const pts = obs.telemetry;
     const latest = pts[pts.length - 1];
 
     if (!this.telemetryBuilt) {
@@ -584,6 +647,24 @@ export class ObservatoryDrawer {
           <div><span class="muted">Organisms</span> <strong class="num" data-tel="pop">0</strong></div>
           <div><span class="muted">Shannon H′</span> <strong class="num" data-tel="shannon">0.00</strong></div>
           <div><span class="muted">Mean speed</span> <strong class="num" data-tel="speed">0</strong></div>
+        </div>
+
+        <div class="perf-strip">
+          <div><span class="muted">Render</span> <strong class="num" data-perf="fps">60 FPS</strong></div>
+          <div><span class="muted">Sim</span> <strong class="num" data-perf="ms">0.6 ms/tick</strong></div>
+          <span class="perf-badge worker" data-perf="mode">Web Worker</span>
+        </div>
+
+        <div class="timemachine-box">
+          <div class="section-head">
+            <span>Biosphere time machine</span>
+            <span class="section-hint num" data-tel="tm-count">1 epoch</span>
+          </div>
+          <input id="epoch-scrubber" name="epochIndex" type="range" min="0" max="0" step="1" value="0" data-tel="tm-range" aria-label="Scrub captured biosphere epochs" />
+          <div class="tm-row">
+            <div class="tm-preview" data-tel="tm-preview">Origin · tick 0</div>
+            <button class="mini-btn primary" data-act="branch-epoch" disabled>Branch</button>
+          </div>
         </div>
 
         <div class="chart-block">
@@ -622,6 +703,14 @@ export class ObservatoryDrawer {
           <div data-tel="chart-div"></div>
         </div>
 
+        <div class="foodweb-block">
+          <div class="section-head">
+            <span>Active food-web and mutualism</span>
+            <span class="section-hint">Click to locate</span>
+          </div>
+          <div class="foodweb-list" data-tel="foodweb"></div>
+        </div>
+
         <div class="records-block">
           <div class="section-head">
             <span>Living world records</span>
@@ -631,6 +720,29 @@ export class ObservatoryDrawer {
         </div>
       `;
 
+      const tmRange = this.bodyEl.querySelector<HTMLInputElement>('[data-tel="tm-range"]')!;
+      tmRange.addEventListener('input', () => {
+        const idx = Number(tmRange.value);
+        const total = this.lastObsRef?.epochs.length ?? 1;
+        this.scrubbedEpochIndex = idx < total - 1 ? idx : null;
+        if (this.lastObsRef) this.updateTimeMachineUI(this.lastObsRef);
+      });
+
+      this.bodyEl.querySelector('[data-act="branch-epoch"]')?.addEventListener('click', () => {
+        if (!this.lastObsRef || this.lastObsRef.epochs.length === 0) return;
+        const idx = this.scrubbedEpochIndex ?? Math.max(0, this.lastObsRef.epochs.length - 1);
+        this.scrubbedEpochIndex = null;
+        this.callbacks.onRestoreEpoch(idx);
+      });
+
+      const fwContainer = this.bodyEl.querySelector<HTMLElement>('[data-tel="foodweb"]')!;
+      fwContainer.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-species-id]');
+        if (!btn) return;
+        const spId = Number(btn.dataset.speciesId);
+        if (Number.isFinite(spId)) this.callbacks.onFocusSpeciesMember(spId);
+      });
+
       const recContainer = this.bodyEl.querySelector<HTMLElement>('[data-tel="records"]')!;
       recContainer.addEventListener('click', (e) => {
         const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-focus-id]');
@@ -638,6 +750,7 @@ export class ObservatoryDrawer {
         const id = Number(btn.dataset.focusId);
         if (Number.isFinite(id)) this.callbacks.onFocusCreature(id);
       });
+
       this.telemetryBuilt = true;
     }
 
@@ -651,6 +764,9 @@ export class ObservatoryDrawer {
     setTxt('photo', `${latest?.phototrophs ?? 0}`);
     setTxt('omni', `${latest?.omnivores ?? 0}`);
     setTxt('pred', `${latest?.predators ?? 0}`);
+
+    this.updatePerfStripOnly(perf);
+    this.updateTimeMachineUI(obs);
 
     const popSvg = this.buildMultiChart(
       pts,
@@ -688,39 +804,123 @@ export class ObservatoryDrawer {
     if (chartDiv) chartDiv.innerHTML = divSvg;
 
     if (!this.pointerDownInBody) {
-      const records = world.getWorldRecords();
-      const recContainer = this.bodyEl.querySelector<HTMLElement>('[data-tel="records"]');
-      if (recContainer) {
-        const existing = recContainer.querySelectorAll<HTMLButtonElement>('.record-row');
-        if (existing.length === records.length) {
-          for (let i = 0; i < records.length; i++) {
-            const r = records[i];
-            const btn = existing[i];
-            btn.dataset.focusId = `${r.creatureId}`;
-            const dot = btn.querySelector<HTMLElement>('.record-dot');
-            const cat = btn.querySelector<HTMLElement>('.record-cat');
-            const sp = btn.querySelector<HTMLElement>('.record-species');
-            const val = btn.querySelector<HTMLElement>('.record-val');
-            if (dot) dot.style.background = `hsl(${Math.round(r.hue)}, 75%, 64%)`;
-            if (cat) cat.textContent = r.category;
-            if (sp) sp.textContent = r.speciesName;
-            if (val) val.textContent = r.valueLabel;
-          }
-        } else {
-          recContainer.innerHTML = records
-            .map(
-              (r) => `
-              <button class="record-row" data-focus-id="${r.creatureId}">
-                <span class="record-dot" style="background:hsl(${Math.round(r.hue)}, 75%, 64%)"></span>
-                <span class="record-cat">${escapeHtml(r.category)}</span>
-                <span class="record-species">${escapeHtml(r.speciesName)}</span>
-                <span class="record-val num">${escapeHtml(r.valueLabel)}</span>
-              </button>
-            `
-            )
-            .join('');
-        }
+      this.updateFoodWebList(obs);
+      this.updateWorldRecordsList(obs);
+    }
+  }
+
+  private updatePerfStripOnly(perf: SimPerfStats): void {
+    const fpsEl = this.bodyEl.querySelector('[data-perf="fps"]');
+    const msEl = this.bodyEl.querySelector('[data-perf="ms"]');
+    const modeEl = this.bodyEl.querySelector<HTMLElement>('[data-perf="mode"]');
+    if (fpsEl) fpsEl.textContent = `${perf.fps} FPS`;
+    if (msEl) msEl.textContent = `${perf.simMsPerTick.toFixed(2)} ms/tick`;
+    if (modeEl) {
+      modeEl.textContent = perf.mode === 'worker' ? 'Web Worker' : 'Main Thread';
+      modeEl.className = `perf-badge ${perf.mode}`;
+    }
+  }
+
+  private updateTimeMachineUI(obs: ObservatoryPacket): void {
+    const epochs = obs.epochs;
+    const countEl = this.bodyEl.querySelector('[data-tel="tm-count"]');
+    const rangeEl = this.bodyEl.querySelector<HTMLInputElement>('[data-tel="tm-range"]');
+    const previewEl = this.bodyEl.querySelector<HTMLElement>('[data-tel="tm-preview"]');
+    const branchBtn = this.bodyEl.querySelector<HTMLButtonElement>('[data-act="branch-epoch"]');
+    if (!rangeEl || !previewEl || !branchBtn) return;
+
+    const maxIdx = Math.max(0, epochs.length - 1);
+    if (this.scrubbedEpochIndex !== null && this.scrubbedEpochIndex > maxIdx) {
+      this.scrubbedEpochIndex = null;
+    }
+    const selIdx = this.scrubbedEpochIndex ?? maxIdx;
+
+    if (countEl) {
+      countEl.textContent = `${epochs.length} epoch${epochs.length === 1 ? '' : 's'}`;
+    }
+    rangeEl.max = `${maxIdx}`;
+    rangeEl.disabled = epochs.length <= 1;
+    if (!this.pointerDownInBody) {
+      rangeEl.value = `${selIdx}`;
+    }
+
+    const ep = epochs[selIdx];
+    if (!ep) {
+      previewEl.textContent = 'Capturing initial epoch…';
+      branchBtn.disabled = true;
+      return;
+    }
+    const isPast = selIdx < maxIdx;
+    previewEl.innerHTML = `<span class="record-dot" style="background:hsl(${Math.round(
+      ep.topSpeciesHue
+    )}, 75%, 64%)"></span><span><strong>${escapeHtml(ep.label)}</strong> · t${ep.tick} · ${
+      ep.totalPop
+    } org · ${ep.speciesCount} spp</span>`;
+    branchBtn.disabled = epochs.length <= 1;
+    branchBtn.textContent = isPast ? `Branch t${ep.tick}` : 'Rewind latest';
+  }
+
+  private updateFoodWebList(obs: ObservatoryPacket): void {
+    const fwContainer = this.bodyEl.querySelector<HTMLElement>('[data-tel="foodweb"]');
+    if (!fwContainer) return;
+    const edges = obs.foodWebEdges;
+    if (edges.length === 0) {
+      fwContainer.innerHTML = `<div class="obs-caption">Observing cross-species predation and cleaning mutualism…</div>`;
+      return;
+    }
+    fwContainer.innerHTML = edges
+      .map((e) => {
+        const isMut = e.kind === 'mutualism';
+        const arrow = isMut ? '↔' : '→';
+        const tag = isMut ? 'mutualism' : 'preys on';
+        return `
+          <button class="foodweb-row" data-species-id="${e.sourceSpeciesId}" title="Click to locate ${escapeHtml(
+          e.sourceName
+        )}">
+            <span class="record-dot" style="background:hsl(${Math.round(e.sourceHue)}, 76%, 64%)"></span>
+            <span class="fw-name">${escapeHtml(e.sourceName)}</span>
+            <span class="fw-arrow ${isMut ? 'mut' : 'pred'}" title="${tag}">${arrow}</span>
+            <span class="record-dot" style="background:hsl(${Math.round(e.targetHue)}, 76%, 64%)"></span>
+            <span class="fw-name">${escapeHtml(e.targetName)}</span>
+            <span class="fw-tag ${isMut ? 'mut' : 'pred'}">${isMut ? 'clean' : 'hunt'}</span>
+          </button>
+        `;
+      })
+      .join('');
+  }
+
+  private updateWorldRecordsList(obs: ObservatoryPacket): void {
+    const records = obs.worldRecords;
+    const recContainer = this.bodyEl.querySelector<HTMLElement>('[data-tel="records"]');
+    if (!recContainer) return;
+    const existing = recContainer.querySelectorAll<HTMLButtonElement>('.record-row');
+    if (existing.length === records.length) {
+      for (let i = 0; i < records.length; i++) {
+        const r = records[i];
+        const btn = existing[i];
+        btn.dataset.focusId = `${r.creatureId}`;
+        const dot = btn.querySelector<HTMLElement>('.record-dot');
+        const cat = btn.querySelector<HTMLElement>('.record-cat');
+        const sp = btn.querySelector<HTMLElement>('.record-species');
+        const val = btn.querySelector<HTMLElement>('.record-val');
+        if (dot) dot.style.background = `hsl(${Math.round(r.hue)}, 75%, 64%)`;
+        if (cat) cat.textContent = r.category;
+        if (sp) sp.textContent = r.speciesName;
+        if (val) val.textContent = r.valueLabel;
       }
+    } else {
+      recContainer.innerHTML = records
+        .map(
+          (r) => `
+          <button class="record-row" data-focus-id="${r.creatureId}">
+            <span class="record-dot" style="background:hsl(${Math.round(r.hue)}, 75%, 64%)"></span>
+            <span class="record-cat">${escapeHtml(r.category)}</span>
+            <span class="record-species">${escapeHtml(r.speciesName)}</span>
+            <span class="record-val num">${escapeHtml(r.valueLabel)}</span>
+          </button>
+        `
+        )
+        .join('');
     }
   }
 
@@ -841,7 +1041,6 @@ export class ObservatoryDrawer {
       this.callbacks.onOpenSculptor();
     });
 
-    // Render miniature procedural portraits onto each jar thumbnail
     for (const s of jar) {
       const cv = this.bodyEl.querySelector<HTMLCanvasElement>(`canvas[data-thumb="${s.id}"]`);
       if (cv) renderSpecimenPortrait(cv, s.genome, 0.8);
@@ -915,13 +1114,13 @@ export class ObservatoryDrawer {
     });
   }
 
-  /** Interactive Wet-Lab Environment Controls + Scenario Selector + Field Naturalist Notes. */
-  private renderLab(world: PelagosWorld): void {
-    const cfg = world.config;
+  /** Wet-Lab Environment Controls + Biosphere Archive + Evolutionary Challenges + Scenarios + Field Notes. */
+  private renderLab(obs: ObservatoryPacket): void {
+    const cfg = obs.config;
 
     const scenarioItems = SCENARIOS.map(
       (s) => `
-      <button class="scenario-card ${s.id === world.scenarioId ? 'active' : ''}" data-scen="${s.id}">
+      <button class="scenario-card ${s.id === obs.scenarioId ? 'active' : ''}" data-scen="${s.id}">
         <div class="scenario-title">${escapeHtml(s.name)}</div>
         <div class="scenario-desc">${escapeHtml(s.summary)}</div>
       </button>
@@ -957,6 +1156,14 @@ export class ObservatoryDrawer {
       </div>
 
       <div class="lab-section">
+        <div class="section-head">
+          <span>Evolutionary lab milestones</span>
+          <span class="section-hint num" data-ref="challenge-tally">0/4</span>
+        </div>
+        <div class="challenges-list" data-ref="challenges"></div>
+      </div>
+
+      <div class="lab-section">
         <div class="section-head"><span>Experiment scenarios</span></div>
         <div class="scenario-list">${scenarioItems}</div>
       </div>
@@ -967,13 +1174,13 @@ export class ObservatoryDrawer {
       </div>
     `;
 
-    this.updateFieldNotesOnly(world);
+    this.updateChallengesOnly(obs);
+    this.updateFieldNotesOnly(obs);
 
     this.bodyEl.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach((slider) => {
       slider.addEventListener('input', () => {
-        const key = slider.dataset.param as keyof typeof cfg;
+        const key = slider.dataset.param as keyof WorldConfig;
         const val = Number(slider.value);
-        (cfg[key] as number) = val;
         const labelVal = slider.parentElement?.querySelector('.slider-val');
         if (labelVal) {
           if (key === 'sunlight' || key === 'mutationRate' || key === 'ventIntensity') {
@@ -986,13 +1193,12 @@ export class ObservatoryDrawer {
             labelVal.textContent = val.toFixed(2);
           }
         }
-        this.callbacks.onConfigChanged();
+        this.callbacks.onConfigPatch({ [key]: val });
       });
     });
 
     this.bodyEl.querySelector<HTMLInputElement>('[data-toggle="diurnalCycle"]')?.addEventListener('change', (e) => {
-      cfg.diurnalCycle = (e.target as HTMLInputElement).checked;
-      this.callbacks.onConfigChanged();
+      this.callbacks.onConfigPatch({ diurnalCycle: (e.target as HTMLInputElement).checked });
     });
 
     this.bodyEl.querySelector('[data-act="export-tank"]')?.addEventListener('click', () => {
@@ -1021,10 +1227,37 @@ export class ObservatoryDrawer {
     });
   }
 
-  private updateFieldNotesOnly(world: PelagosWorld): void {
+  private updateChallengesOnly(obs: ObservatoryPacket): void {
+    const container = this.bodyEl.querySelector<HTMLElement>('[data-ref="challenges"]');
+    const tally = this.bodyEl.querySelector<HTMLElement>('[data-ref="challenge-tally"]');
+    if (!container) return;
+    const list = obs.challenges;
+    const doneCount = list.filter((c) => c.completed).length;
+    if (tally) tally.textContent = `${doneCount}/${list.length}`;
+
+    container.innerHTML = list
+      .map((ch) => {
+        const pct = Math.round(clamp(ch.progress, 0, 1) * 100);
+        return `
+          <div class="challenge-row ${ch.completed ? 'done' : ''}" title="${escapeHtml(ch.description)}">
+            <div class="challenge-top">
+              <span class="challenge-title">${escapeHtml(ch.title)}</span>
+              <span class="challenge-status num">${escapeHtml(ch.progressLabel)}</span>
+            </div>
+            <div class="challenge-desc">${escapeHtml(ch.description)}</div>
+            <div class="challenge-bar">
+              <div class="challenge-fill" style="width:${pct}%;background:hsl(${Math.round(ch.hue)}, 66%, 58%)"></div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  private updateFieldNotesOnly(obs: ObservatoryPacket): void {
     const container = this.bodyEl.querySelector('[data-ref="field-notes"]');
     if (!container) return;
-    container.innerHTML = world.taxonomy.notes
+    container.innerHTML = obs.fieldNotes
       .slice(0, 26)
       .map(
         (n) => `

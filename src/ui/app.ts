@@ -1,19 +1,21 @@
-import { PelagosWorld } from '../sim/world';
+import { SimClient } from '../sim/simClient';
 import { SCENARIOS, getScenarioById } from '../sim/scenarios';
+import { REEF_TEMPLATES } from '../sim/reefTemplates';
 import {
   ArchetypeId,
   Clade,
-  Creature,
+  FLUID_COLS,
+  FLUID_ROWS,
   Genome,
   OpticalMode,
+  ReefTemplateId,
   SavedSpecimen,
   ToolId,
   WORLD_HEIGHT,
   WORLD_WIDTH,
   WorldSnapshotV1,
 } from '../sim/types';
-import { createArchetypeGenome, decodeDNA } from '../sim/genome';
-import { PRNG } from '../sim/prng';
+import { decodeDNA } from '../sim/genome';
 import { Camera } from '../render/camera';
 import { WebGLFluidRenderer } from '../render/webglFluid';
 import { OrganismRenderer, OverlayState } from '../render/organismRenderer';
@@ -27,11 +29,12 @@ import { createSavedSpecimen, loadSpecimenJar, saveSpecimenJar } from './jarStor
 
 /**
  * Top-level Pelagos interactive microscopy studio controller.
- * Coordinates simulation stepping, chunked fast-forward leaps, WebGL2 fluid optics,
- * Canvas2D articulated organism overlay, wet-lab tools, Genome Sculptor, audio synthesis, and UI panels.
+ * Coordinates off-thread Web Worker simulation stepping (with automatic main-thread fallback),
+ * WebGL2 fluid optics, Canvas2D articulated organism overlay, wet-lab tools & reef blueprints,
+ * Genome Sculptor, spatial hydrophone audio synthesis, and live observatory panels.
  */
 export class PelagosApp {
-  private world: PelagosWorld;
+  private sim: SimClient;
   private camera: Camera;
   private fluidRenderer: WebGLFluidRenderer;
   private organismRenderer: OrganismRenderer;
@@ -72,7 +75,6 @@ export class PelagosApp {
 
   private paused = false;
   private simSpeed = 1;
-  private jumpingTicksRemaining = 0;
 
   private isPointerDown = false;
   private isPanning = false;
@@ -101,12 +103,20 @@ export class PelagosApp {
   private lastFrameMs = performance.now();
   private simAccumulator = 0;
   private frameCounter = 0;
-  private uiRng = new PRNG(987654321);
   private scopeBuf = new Uint8Array(64);
 
   constructor(mount: HTMLElement) {
-    this.world = new PelagosWorld();
-    this.world.loadScenario(SCENARIOS[0]);
+    this.sim = new SimClient(SCENARIOS[0].id, {
+      onToast: (msg) => this.showToast(msg),
+      onAutoSelectCreature: (id) => {
+        this.selectedCreatureId = id;
+      },
+      onJumpComplete: () => {
+        this.jumpBtn.classList.remove('active');
+        this.jumpBtn.textContent = '+500 ticks';
+        this.observatory.update(this.sim.getObservatory(), this.sim.getPerfStats(), this.jar, true);
+      },
+    });
     this.camera = new Camera();
     this.audio = new HydrophoneAudio();
     this.clipRecorder = new ClipRecorder();
@@ -132,32 +142,16 @@ export class PelagosApp {
     this.stageEl.append(this.fluidCanvas, this.organismCanvas);
     mount.append(this.stageEl);
 
-    this.fluidRenderer = new WebGLFluidRenderer(
-      this.fluidCanvas,
-      this.world.fluid.cols,
-      this.world.fluid.rows
-    );
+    this.fluidRenderer = new WebGLFluidRenderer(this.fluidCanvas, FLUID_COLS, FLUID_ROWS);
     this.organismRenderer = new OrganismRenderer(this.organismCanvas);
 
     // Interactive Genome Sculptor modal
     this.genomeLab = new GenomeLab({
       onRelease: (genome, count, label) => {
-        let lastCreated: Creature | null = null;
-        for (let i = 0; i < count; i++) {
-          const x = this.camera.x + this.uiRng.range(-85, 85);
-          const y = this.camera.y + this.uiRng.range(-65, 65);
-          const c = this.world.spawnGenome(genome, x, y, i === 0 ? label : undefined);
-          if (c) lastCreated = c;
-        }
-        if (lastCreated) {
-          this.selectedCreatureId = lastCreated.id;
-          this.showToast(`Released ${count} × ${label}`);
-        } else {
-          this.showToast('Move camera over open water to release specimen');
-        }
+        this.sim.spawnGenome(genome, this.camera.x, this.camera.y, count, label);
       },
       onSaveToJar: (genome, label) => {
-        this.collectGenome(genome, label, this.world.maxGeneration);
+        this.collectGenome(genome, label, this.sim.getFrame().maxGeneration);
       },
       onClose: () => {},
     });
@@ -173,28 +167,19 @@ export class PelagosApp {
         this.followSelected = !this.followSelected;
         this.inspector.setFollowState(this.followSelected);
         if (this.followSelected && this.selectedCreatureId !== null) {
-          const c = this.world.getCreatureById(this.selectedCreatureId);
-          if (c) this.camera.focusOn(c.x, c.y, Math.max(this.camera.targetZoom, 1.9));
+          const pos = this.sim.findCreaturePositionById(this.selectedCreatureId);
+          if (pos) this.camera.focusOn(pos.x, pos.y, Math.max(this.camera.targetZoom, 1.9));
         }
       },
       onCollect: (genome, speciesName, generation) => this.collectGenome(genome, speciesName, generation),
       onClone: (c) => {
-        const clone = this.world.cloneCreature(c.id);
-        if (clone) this.showToast(`Cloned ${this.world.taxonomy.getSpeciesName(clone.speciesId)}`);
+        this.sim.cloneCreature(c.id);
       },
       onReviveGenome: (genome, speciesName) => {
-        const x = this.camera.x + this.uiRng.range(-70, 70);
-        const y = this.camera.y + this.uiRng.range(-50, 50);
-        const revived = this.world.spawnGenome(genome, x, y, `${speciesName} revival`);
-        if (revived) {
-          this.selectedCreatureId = revived.id;
-          this.showToast(`Revived ${speciesName}`);
-        }
+        this.sim.spawnGenome(genome, this.camera.x, this.camera.y, 1, `${speciesName} revival`);
       },
       onMutate: (c) => {
-        if (this.world.mutateCreatureById(c.id)) {
-          this.showToast(`Induced mutation in ${this.world.taxonomy.getSpeciesName(c.speciesId)}`);
-        }
+        this.sim.mutateCreature(c.id);
       },
       onOpenSculptor: (genome, speciesName) => {
         this.genomeLab.open(genome, speciesName);
@@ -210,16 +195,16 @@ export class PelagosApp {
         this.highlightSpeciesId = spId;
       },
       onFocusCreature: (id) => {
-        const c = this.world.getCreatureById(id);
-        if (c) {
-          this.selectedCreatureId = c.id;
+        const pos = this.sim.findCreaturePositionById(id);
+        if (pos) {
+          this.selectedCreatureId = id;
           this.followSelected = true;
           this.inspector.setFollowState(true);
-          this.camera.focusOn(c.x, c.y, Math.max(1.85, this.camera.targetZoom));
+          this.camera.focusOn(pos.x, pos.y, Math.max(1.85, this.camera.targetZoom));
         }
       },
       onFocusSpeciesMember: (speciesId) => {
-        const member = this.world.creatures.find((c) => c.speciesId === speciesId);
+        const member = this.sim.findSpeciesMember(speciesId);
         if (member) {
           this.selectedCreatureId = member.id;
           this.followSelected = true;
@@ -228,19 +213,7 @@ export class PelagosApp {
         }
       },
       onReviveClade: (cladeId) => {
-        const pt = this.findOpenWaterNear(this.camera.x, this.camera.y);
-        if (!pt) {
-          this.showToast('Pan camera over open water to revive fossil');
-          return;
-        }
-        const revived = this.world.reviveClade(cladeId, pt.x, pt.y);
-        if (revived) {
-          this.selectedCreatureId = revived.id;
-          this.followSelected = true;
-          this.inspector.setFollowState(true);
-          this.camera.focusOn(revived.x, revived.y, Math.max(1.8, this.camera.targetZoom));
-          this.showToast(`Revived ${this.world.taxonomy.getSpeciesName(cladeId)}`);
-        }
+        this.sim.reviveClade(cladeId, this.camera.x, this.camera.y);
       },
       onCollectClade: (clade: Clade) => {
         this.collectGenome(clade.founderGenome, clade.name, clade.peakGeneration);
@@ -251,7 +224,7 @@ export class PelagosApp {
       onOpenSculptor: () => {
         this.genomeLab.open();
       },
-      onExportWorld: () => this.exportBiosphereFile(),
+      onExportWorld: () => void this.exportBiosphereFile(),
       onImportWorldFile: (file) => void this.importBiosphereFile(file),
       onCapturePlate: () => this.handleCapturePlate(),
       onSelectScenario: (id) => this.loadScenario(id),
@@ -260,7 +233,7 @@ export class PelagosApp {
         this.jar = this.jar.filter((s) => s.id !== id);
         saveSpecimenJar(this.jar);
         this.observatory.markJarDirty();
-        this.observatory.update(this.world, this.jar, true);
+        this.observatory.update(this.sim.getObservatory(), this.sim.getPerfStats(), this.jar, true);
       },
       onImportDNA: (code) => {
         try {
@@ -269,22 +242,31 @@ export class PelagosApp {
           this.jar.unshift(item);
           saveSpecimenJar(this.jar);
           this.observatory.markJarDirty();
-          this.observatory.update(this.world, this.jar, true);
+          this.observatory.update(this.sim.getObservatory(), this.sim.getPerfStats(), this.jar, true);
           return { ok: true };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : 'Invalid DNA' };
         }
       },
       onSpliceRelease: (genome, label) => {
-        const cx = this.camera.x + this.uiRng.range(-70, 70);
-        const cy = this.camera.y + this.uiRng.range(-50, 50);
-        const created = this.world.spawnGenome(genome, cx, cy, label);
-        if (created) {
-          this.selectedCreatureId = created.id;
-          this.showToast(`Released ${label}`);
-        }
+        this.sim.spawnGenome(genome, this.camera.x, this.camera.y, 1, label);
       },
-      onConfigChanged: () => {},
+      onConfigPatch: (patch) => {
+        this.sim.updateConfig(patch);
+      },
+      onRestoreEpoch: (epochIndex) => {
+        this.selectedCreatureId = null;
+        this.followSelected = false;
+        this.inspector.clearPreserved();
+        this.inspector.setFollowState(false);
+        this.highlightSpeciesId = null;
+        this.lastBulletinTick = -1;
+        this.bulletinEl.classList.add('hidden');
+        this.jumpBtn.classList.remove('active');
+        this.jumpBtn.textContent = '+500 ticks';
+        this.observatory.markLabDirty();
+        this.sim.restoreEpoch(epochIndex);
+      },
     });
 
     this.buildChrome(mount);
@@ -346,7 +328,7 @@ export class PelagosApp {
     this.bulletinEl.setAttribute('aria-live', 'polite');
     this.bulletinEl.addEventListener('click', () => {
       if (this.lastBulletinSpeciesId !== null) {
-        const member = this.world.creatures.find((c) => c.speciesId === this.lastBulletinSpeciesId);
+        const member = this.sim.findSpeciesMember(this.lastBulletinSpeciesId);
         if (member) {
           this.selectedCreatureId = member.id;
           this.followSelected = true;
@@ -372,7 +354,7 @@ export class PelagosApp {
         <button class="dock-btn active" data-tool="observe" title="Inspect organism (1)">Inspect</button>
         <button class="dock-btn" data-tool="stir" title="Stir fluid currents (2)">Stir</button>
         <button class="dock-btn" data-tool="feed" title="Drop phytoplankton nutrients (3)">Feed</button>
-        <button class="dock-btn" data-tool="rock" title="Sculpt or carve basalt reef (4)">Reef</button>
+        <button class="dock-btn" data-tool="rock" title="Sculpt reef or stamp blueprint (4)">Reef</button>
         <button class="dock-btn" data-tool="vent" title="Place or remove hydrothermal vent (5)">Vent</button>
         <button class="dock-btn" data-tool="jet" title="Drag to aim a persistent current jet (6)">Jet</button>
         <button class="dock-btn" data-tool="mutagen" title="Emit UV mutagenesis wave (7)">Mutagen</button>
@@ -397,8 +379,12 @@ export class PelagosApp {
       </div>
     `;
 
+    const topNotices = document.createElement('div');
+    topNotices.className = 'top-notices';
+    topNotices.append(this.bulletinEl, this.statusToastEl);
+
     bottomDock.append(this.toolSubbarEl, dockRow);
-    mount.append(topBar, this.statusToastEl, this.bulletinEl, this.guideBackdropEl, bottomDock);
+    mount.append(topBar, topNotices, this.guideBackdropEl, bottomDock);
 
     this.scenarioSelect = topBar.querySelector('.scenario-select')!;
     this.censusEl = topBar.querySelector('[data-ref="census"]')!;
@@ -415,7 +401,7 @@ export class PelagosApp {
       this.loadScenario(this.scenarioSelect.value);
     });
     topBar.querySelector('[data-act="reset-scen"]')!.addEventListener('click', () => {
-      this.loadScenario(this.world.scenarioId);
+      this.loadScenario(this.sim.getFrame().scenarioId);
     });
     this.trailsBtn.addEventListener('click', () => this.toggleTrails());
     topBar.querySelector('[data-act="plate"]')!.addEventListener('click', () => this.handleCapturePlate());
@@ -443,8 +429,8 @@ export class PelagosApp {
     });
 
     this.jumpBtn.addEventListener('click', () => {
-      if (this.jumpingTicksRemaining > 0) return;
-      this.jumpingTicksRemaining = 500;
+      if (this.sim.isJumping()) return;
+      this.sim.startJump(500);
       this.jumpBtn.classList.add('active');
       this.jumpBtn.textContent = 'Evolving…';
     });
@@ -455,7 +441,10 @@ export class PelagosApp {
       const next = !this.observatory.getOpen();
       this.observatory.setOpen(next);
       this.obsBtn.classList.toggle('active', next);
-      if (next) this.observatory.update(this.world, this.jar, true);
+      if (next) {
+        this.sim.requestObservatoryRefresh();
+        this.observatory.update(this.sim.getObservatory(), this.sim.getPerfStats(), this.jar, true);
+      }
     });
   }
 
@@ -473,31 +462,37 @@ export class PelagosApp {
   }
 
   private handleCapturePlate(): void {
-    // Perform synchronous WebGL2 render so the drawing buffer is guaranteed fresh before compositing
-    const dLight = this.world.getDiurnalLight();
-    const sunW = this.world.config.sunlight * this.world.config.westSunlightMultiplier * dLight;
-    const sunE = this.world.config.sunlight * this.world.config.eastSunlightMultiplier * dLight;
-    this.fluidRenderer.render(this.world.fluid, this.camera, this.mode, performance.now() / 1000, sunW, sunE);
+    const frame = this.sim.getFrame();
+    this.fluidRenderer.renderPacked(
+      frame.buffers.bufA,
+      frame.buffers.bufB,
+      frame.buffers.bufBio,
+      this.camera,
+      this.mode,
+      performance.now() / 1000,
+      frame.sunWest,
+      frame.sunEast
+    );
 
-    const scen = getScenarioById(this.world.scenarioId);
+    const scen = getScenarioById(frame.scenarioId);
     captureSpecimenPlate(this.fluidCanvas, this.organismCanvas, {
       scenarioName: scen.name,
       mode: this.mode,
-      organisms: this.world.creatures.length,
-      species: this.world.taxonomy.getLivingClades().length,
-      generation: this.world.maxGeneration,
+      organisms: frame.creatureCount,
+      species: frame.livingSpeciesCount,
+      generation: frame.maxGeneration,
       magnification: this.camera.getMagnification(),
     });
     this.showToast('Saved darkfield specimen plate PNG');
   }
 
-  private exportBiosphereFile(): void {
-    const snap = this.world.exportSnapshot();
+  private async exportBiosphereFile(): Promise<void> {
+    const snap = await this.sim.exportSnapshotAsync();
     const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `pelagos-${this.world.scenarioId}-gen${this.world.maxGeneration}.json`;
+    a.download = `pelagos-${snap.scenarioId}-gen${snap.maxGeneration}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     this.showToast(`Saved biosphere (${snap.creatures.length} organisms)`);
@@ -507,14 +502,16 @@ export class PelagosApp {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as WorldSnapshotV1;
-      this.world.importSnapshot(parsed);
-      this.scenarioSelect.value = getScenarioById(this.world.scenarioId).id;
+      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.creatures)) {
+        throw new Error('Invalid Pelagos biosphere snapshot');
+      }
+      this.sim.importSnapshot(parsed);
+      this.scenarioSelect.value = getScenarioById(parsed.scenarioId).id;
       this.selectedCreatureId = null;
       this.followSelected = false;
       this.inspector.clearPreserved();
+      this.inspector.setFollowState(false);
       this.observatory.markLabDirty();
-      this.observatory.update(this.world, this.jar, true);
-      this.showToast(`Loaded biosphere (${this.world.creatures.length} organisms, Gen ${this.world.maxGeneration})`);
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : 'Could not load biosphere file');
     }
@@ -533,15 +530,27 @@ export class PelagosApp {
 
     if (this.activeTool === 'rock') {
       this.toolSubbarEl.classList.remove('hidden');
+      const tplButtons = REEF_TEMPLATES.map(
+        (t) =>
+          `<button class="sub-pill" data-reef-tpl="${t.id}" title="${t.description}">${t.label}</button>`
+      ).join('');
       this.toolSubbarEl.innerHTML = `
-        <span class="subbar-hint">Drag across the tank</span>
-        <button class="sub-pill ${!this.rockEraseMode ? 'active' : ''}" data-rock="paint">Build basalt reef</button>
-        <button class="sub-pill ${this.rockEraseMode ? 'active' : ''}" data-rock="erase">Carve channel</button>
+        <button class="sub-pill ${!this.rockEraseMode ? 'active' : ''}" data-rock="paint">Build reef</button>
+        <button class="sub-pill ${this.rockEraseMode ? 'active' : ''}" data-rock="erase">Carve</button>
+        <span class="subbar-sep"></span>
+        <span class="subbar-hint">Stamp:</span>
+        ${tplButtons}
       `;
       this.toolSubbarEl.querySelectorAll<HTMLButtonElement>('[data-rock]').forEach((b) => {
         b.addEventListener('click', () => {
           this.rockEraseMode = b.dataset.rock === 'erase';
           this.syncActiveToolUI();
+        });
+      });
+      this.toolSubbarEl.querySelectorAll<HTMLButtonElement>('[data-reef-tpl]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = b.dataset.reefTpl as ReefTemplateId;
+          this.sim.applyReefTemplate(id);
         });
       });
     } else if (this.activeTool === 'spawn') {
@@ -621,21 +630,19 @@ export class PelagosApp {
 
   private loadScenario(id: string): void {
     const scenario = getScenarioById(id);
-    this.world.loadScenario(scenario);
+    this.sim.loadScenario(scenario.id);
     this.scenarioSelect.value = scenario.id;
     this.selectedCreatureId = null;
     this.followSelected = false;
     this.inspector.clearPreserved();
+    this.inspector.setFollowState(false);
     this.highlightSpeciesId = null;
     this.lastBulletinTick = -1;
     this.bulletinEl.classList.add('hidden');
-    this.jumpingTicksRemaining = 0;
     this.jumpBtn.classList.remove('active');
     this.jumpBtn.textContent = '+500 ticks';
     this.camera.resetView();
     this.observatory.markLabDirty();
-    this.observatory.update(this.world, this.jar, true);
-    this.showToast(`Loaded ${scenario.name}`);
   }
 
   private collectGenome(genome: Genome, spName: string, generation: number): void {
@@ -644,40 +651,17 @@ export class PelagosApp {
     if (this.jar.length > 32) this.jar.length = 32;
     saveSpecimenJar(this.jar);
     this.observatory.markJarDirty();
-    this.observatory.update(this.world, this.jar, true);
+    this.observatory.update(this.sim.getObservatory(), this.sim.getPerfStats(), this.jar, true);
     this.showToast(`Collected ${spName} to specimen jar`);
   }
 
   private releaseFromJar(sp: SavedSpecimen): void {
-    const x = this.camera.x + this.uiRng.range(-75, 75);
-    const y = this.camera.y + this.uiRng.range(-55, 55);
-    const created = this.world.spawnGenome(sp.genome, x, y, sp.speciesName);
-    if (created) {
-      this.selectedCreatureId = created.id;
-      this.showToast(`Released ${sp.speciesName} into tank`);
-    } else {
-      this.showToast('Move camera over open water to release specimen');
-    }
-  }
-
-  private findOpenWaterNear(wx: number, wy: number): { x: number; y: number } | null {
-    for (let attempt = 0; attempt < 28; attempt++) {
-      const r = attempt === 0 ? 0 : 18 + attempt * 8;
-      const ang = this.uiRng.range(0, Math.PI * 2);
-      const x = Math.max(40, Math.min(WORLD_WIDTH - 40, wx + Math.cos(ang) * r));
-      const y = Math.max(40, Math.min(WORLD_HEIGHT - 40, wy + Math.sin(ang) * r));
-      if (!this.world.fluid.isSolidWorld(x, y)) return { x, y };
-    }
-    return null;
+    this.sim.spawnGenome(sp.genome, this.camera.x, this.camera.y, 1, sp.speciesName);
   }
 
   private cycleSelectedSpecimen(dir: 1 | -1): void {
-    const list = this.world.creatures;
-    if (list.length === 0) return;
-    const sorted = list.slice().sort((a, b) => a.id - b.id);
-    const curIdx = sorted.findIndex((c) => c.id === this.selectedCreatureId);
-    const nextIdx = curIdx < 0 ? 0 : (curIdx + dir + sorted.length) % sorted.length;
-    const chosen = sorted[nextIdx];
+    const chosen = this.sim.cycleCreatureId(this.selectedCreatureId, dir);
+    if (!chosen) return;
     this.selectedCreatureId = chosen.id;
     this.followSelected = true;
     this.inspector.setFollowState(true);
@@ -693,7 +677,8 @@ export class PelagosApp {
       this.clipRecorder.stop();
       return;
     }
-    const base = `pelagos-${this.world.scenarioId}-gen${this.world.maxGeneration}`;
+    const frame = this.sim.getFrame();
+    const base = `pelagos-${frame.scenarioId}-gen${frame.maxGeneration}`;
     const ok = this.clipRecorder.start(
       this.organismCanvas.width,
       this.organismCanvas.height,
@@ -753,17 +738,17 @@ export class PelagosApp {
           </div>
           <div class="guide-col">
             <div class="guide-head">Instruments and lab</div>
-            <div class="guide-row"><kbd>1 – 8</kbd><span>Switch wet-lab tools</span></div>
+            <div class="guide-row"><kbd>1 – 8</kbd><span>Switch wet-lab tools (Reef stamps in 4)</span></div>
             <div class="guide-row"><kbd>Space</kbd><span>Pause or resume time</span></div>
             <div class="guide-row"><kbd>T</kbd><span>Bioluminescent motion ribbons</span></div>
             <div class="guide-row"><kbd>M</kbd><span>Spatial underwater hydrophone</span></div>
-            <div class="guide-row"><kbd>O</kbd><span>Evolutionary observatory &amp; fossils</span></div>
+            <div class="guide-row"><kbd>O</kbd><span>Observatory, Fossils &amp; Time Machine</span></div>
             <div class="guide-row"><kbd>P / V</kbd><span>Capture PNG plate / WebM clip</span></div>
             <div class="guide-row"><kbd>R / ?</kbd><span>Restart scenario / toggle guide</span></div>
           </div>
         </div>
         <p class="obs-caption" style="padding: 0 16px 14px;">
-          Tip: Open <strong>Observatory → Cladogram</strong> and click any living or extinct clade to view its Ernst Haeckel monograph and revive fossil DNA.
+          Tip: Open <strong>Observatory → Telemetry</strong> to scrub the Biosphere Time Machine and watch live cross-species cleaning stations and food-web links emerge.
         </p>
       </div>
     `;
@@ -814,7 +799,6 @@ export class PelagosApp {
       const sy = e.clientY - rect.top;
       this.activePointers.set(e.pointerId, { x: sx, y: sy });
 
-      // Multi-touch pinch-zoom & two-finger pan (iPad & trackpad touch support)
       if (this.activePointers.size === 2) {
         const pts = Array.from(this.activePointers.values());
         this.lastPinchDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
@@ -849,7 +833,7 @@ export class PelagosApp {
 
       if (this.activeTool === 'observe') {
         const hitPad = (e.pointerType === 'touch' ? 44 : 34) / this.camera.zoom;
-        const hit = this.world.findCreatureAt(w.x, w.y, hitPad);
+        const hit = this.sim.findCreatureAt(w.x, w.y, hitPad);
         if (hit) {
           this.selectedCreatureId = hit.id;
         } else {
@@ -858,36 +842,22 @@ export class PelagosApp {
           this.inspector.setFollowState(false);
         }
       } else if (this.activeTool === 'feed') {
-        this.world.fluid.addNutrient(w.x, w.y, 0.95, 64);
-        this.world.spawnDetritusCluster(w.x, w.y, 7, 36, 158, 12);
+        this.sim.feed(w.x, w.y, 0.95, 64, 7, 36, 12);
       } else if (this.activeTool === 'rock') {
         const erase = e.button === 2 || this.rockEraseMode;
-        this.world.fluid.setSolidDisk(w.x, w.y, 28, !erase);
+        this.sim.drawRockLine(w.x, w.y, w.x, w.y, 28, !erase);
       } else if (this.activeTool === 'vent') {
-        if (this.world.removeVentNear(w.x, w.y, 38)) {
-          this.showToast('Removed hydrothermal vent');
-        } else {
-          this.world.addVent(w.x, w.y, 1.25, 54);
-          this.showToast('Placed hydrothermal vent');
-        }
+        this.sim.toggleVent(w.x, w.y);
       } else if (this.activeTool === 'jet') {
-        if (this.world.removeJetNear(w.x, w.y, 34)) {
+        if (this.sim.removeJetNear(w.x, w.y, 34)) {
           this.jetDragStart = null;
-          this.showToast('Removed current jet');
         } else {
           this.jetDragStart = { x: w.x, y: w.y };
         }
       } else if (this.activeTool === 'mutagen') {
-        const n = this.world.applyMutagenPulse(w.x, w.y, 125);
-        this.showToast(n > 0 ? `Mutated ${n} organism${n === 1 ? '' : 's'}` : 'UV pulse emitted');
+        this.sim.mutagen(w.x, w.y, 125);
       } else if (this.activeTool === 'spawn') {
-        const g: Genome = createArchetypeGenome(this.spawnArchetype, this.uiRng);
-        const created = this.world.spawnGenome(g, w.x, w.y);
-        if (created) {
-          this.selectedCreatureId = created.id;
-        } else {
-          this.showToast('Cannot spawn inside solid reef');
-        }
+        this.sim.spawnArchetype(this.spawnArchetype, w.x, w.y);
       }
     });
 
@@ -933,27 +903,15 @@ export class PelagosApp {
         const dy = w.y - this.lastWorldY;
         const dist = Math.hypot(dx, dy);
         if (dist > 0.5) {
-          this.world.fluid.addVelocityImpulse(w.x, w.y, dx * 7.5, dy * 7.5, 56);
+          this.sim.stir(w.x, w.y, dx * 7.5, dy * 7.5, 56);
           this.audio.notifyStir(dist * 12);
         }
       } else if (this.activeTool === 'feed') {
-        this.world.fluid.addNutrient(w.x, w.y, 0.34, 58);
-        if (Math.hypot(w.x - this.lastWorldX, w.y - this.lastWorldY) > 14) {
-          this.world.spawnDetritusCluster(w.x, w.y, 2, 24, 158, 10);
-        }
+        const moved = Math.hypot(w.x - this.lastWorldX, w.y - this.lastWorldY);
+        this.sim.feed(w.x, w.y, 0.34, 58, moved > 14 ? 2 : 0, 24, 10);
       } else if (this.activeTool === 'rock') {
         const erase = (e.buttons & 2) !== 0 || this.rockEraseMode;
-        const dist = Math.hypot(w.x - this.lastWorldX, w.y - this.lastWorldY);
-        const steps = Math.max(1, Math.ceil(dist / 10));
-        for (let s = 1; s <= steps; s++) {
-          const t = s / steps;
-          this.world.fluid.setSolidDisk(
-            this.lastWorldX + (w.x - this.lastWorldX) * t,
-            this.lastWorldY + (w.y - this.lastWorldY) * t,
-            28,
-            !erase
-          );
-        }
+        this.sim.drawRockLine(this.lastWorldX, this.lastWorldY, w.x, w.y, 28, !erase);
       }
 
       this.lastScreenX = sx;
@@ -973,9 +931,8 @@ export class PelagosApp {
         const dist = Math.hypot(dx, dy);
         const angle = dist > 8 ? Math.atan2(dy, dx) : 0;
         const strength = dist > 8 ? Math.min(1.8, Math.max(0.65, dist / 65)) : 1.0;
-        this.world.addJet(this.jetDragStart.x, this.jetDragStart.y, angle, strength, 54);
+        this.sim.addJet(this.jetDragStart.x, this.jetDragStart.y, angle, strength, 54);
         this.jetDragStart = null;
-        this.showToast('Placed directional current jet');
       }
       if (this.activePointers.size === 0) {
         this.isPointerDown = false;
@@ -1011,7 +968,7 @@ export class PelagosApp {
       if (this.activeTool !== 'observe') return;
       const rect = el.getBoundingClientRect();
       const w = this.camera.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-      const hit = this.world.findCreatureAt(w.x, w.y, 32 / this.camera.zoom);
+      const hit = this.sim.findCreatureAt(w.x, w.y, 32 / this.camera.zoom);
       if (hit) {
         this.selectedCreatureId = hit.id;
         this.followSelected = true;
@@ -1087,14 +1044,17 @@ export class PelagosApp {
         const next = !this.observatory.getOpen();
         this.observatory.setOpen(next);
         this.obsBtn.classList.toggle('active', next);
-        if (next) this.observatory.update(this.world, this.jar, true);
+        if (next) {
+          this.sim.requestObservatoryRefresh();
+          this.observatory.update(this.sim.getObservatory(), this.sim.getPerfStats(), this.jar, true);
+        }
       } else if (key === 'm') {
         this.toggleAudio();
       } else if (key === 'f' && this.selectedCreatureId !== null) {
         this.followSelected = !this.followSelected;
         this.inspector.setFollowState(this.followSelected);
       } else if (key === 'r') {
-        this.loadScenario(this.world.scenarioId);
+        this.loadScenario(this.sim.getFrame().scenarioId);
       } else if (key === '0') {
         this.followSelected = false;
         this.inspector.setFollowState(false);
@@ -1170,42 +1130,42 @@ export class PelagosApp {
     const rawDt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000));
     this.lastFrameMs = nowMs;
     this.frameCounter++;
+    this.sim.recordFrameDelta(rawDt);
 
-    if (this.jumpingTicksRemaining > 0) {
-      const budget = Math.min(18, this.jumpingTicksRemaining);
-      for (let i = 0; i < budget; i++) {
-        this.world.step();
-      }
-      this.jumpingTicksRemaining -= budget;
-      this.world.drainEvents();
-      if (this.jumpingTicksRemaining <= 0) {
-        this.jumpBtn.classList.remove('active');
-        this.jumpBtn.textContent = '+500 ticks';
-        this.observatory.update(this.world, this.jar, true);
-        this.showToast(`Advanced to generation ${this.world.maxGeneration}`);
-      }
-    } else if (!this.paused) {
+    // Compute simulation steps for this frame and dispatch to Web Worker (or fallback)
+    let steps = 0;
+    if (!this.paused && !this.sim.isJumping()) {
       this.simAccumulator += rawDt * this.simSpeed;
       const stepDt = 1 / 30;
-      let steps = 0;
       const maxSteps = Math.max(2, this.simSpeed * 2);
       while (this.simAccumulator >= stepDt && steps < maxSteps) {
-        this.world.step(stepDt);
         this.simAccumulator -= stepDt;
         steps++;
       }
       if (steps === maxSteps) this.simAccumulator = 0;
     }
 
-    let inspected: Creature | null = null;
+    this.sim.pump(steps, this.selectedCreatureId, this.showTrails, this.observatory.getOpen());
+    const frame = this.sim.getFrame();
+
+    // Sync selected specimen tracking smoothly across Worker frames
+    const inspected =
+      this.selectedCreatureId !== null &&
+      frame.inspectedCreature &&
+      frame.inspectedCreature.id === this.selectedCreatureId
+        ? frame.inspectedCreature
+        : null;
+
     if (this.selectedCreatureId !== null) {
-      inspected = this.world.getCreatureById(this.selectedCreatureId);
-      if (!inspected) {
+      const pos = inspected
+        ? { x: inspected.x, y: inspected.y }
+        : this.sim.findCreaturePositionById(this.selectedCreatureId);
+      if (!pos) {
         this.selectedCreatureId = null;
         this.followSelected = false;
         this.inspector.setFollowState(false);
       } else if (this.followSelected) {
-        this.camera.focusOn(inspected.x, inspected.y);
+        this.camera.focusOn(pos.x, pos.y);
       }
     }
 
@@ -1225,10 +1185,16 @@ export class PelagosApp {
 
     this.camera.update(rawDt);
 
-    const dLight = this.world.getDiurnalLight();
-    const sunW = this.world.config.sunlight * this.world.config.westSunlightMultiplier * dLight;
-    const sunE = this.world.config.sunlight * this.world.config.eastSunlightMultiplier * dLight;
-    this.fluidRenderer.render(this.world.fluid, this.camera, this.mode, nowMs / 1000, sunW, sunE);
+    this.fluidRenderer.renderPacked(
+      frame.buffers.bufA,
+      frame.buffers.bufB,
+      frame.buffers.bufBio,
+      this.camera,
+      this.mode,
+      nowMs / 1000,
+      frame.sunWest,
+      frame.sunEast
+    );
 
     const overlay: OverlayState = {
       selectedCreatureId: this.selectedCreatureId,
@@ -1242,14 +1208,14 @@ export class PelagosApp {
       cursorInCanvas: this.cursorInCanvas,
       mode: this.mode,
     };
-    this.organismRenderer.render(this.world, this.camera, overlay, this.paused ? 0 : rawDt);
+    this.organismRenderer.render(frame, this.camera, overlay, this.paused ? 0 : rawDt);
 
     if (this.clipRecorder.isRecording()) {
-      const scen = getScenarioById(this.world.scenarioId);
+      const scen = getScenarioById(frame.scenarioId);
       this.clipRecorder.captureFrame(
         this.fluidCanvas,
         this.organismCanvas,
-        `Pelagos — ${scen.name} · Gen ${this.world.maxGeneration} · ${this.camera.getMagnification()}×`,
+        `Pelagos — ${scen.name} · Gen ${frame.maxGeneration} · ${this.camera.getMagnification()}×`,
         nowMs
       );
       if (this.clipBtn && this.frameCounter % 10 === 0) {
@@ -1258,10 +1224,10 @@ export class PelagosApp {
       }
     }
 
-    const events = this.world.drainEvents();
+    const events = this.sim.drainEvents();
     const vis = this.camera.getVisibleHalfExtents();
     this.audio.update(
-      this.world.fluid.meanKineticEnergy,
+      frame.meanFluidKE,
       events,
       inspected,
       {
@@ -1271,14 +1237,13 @@ export class PelagosApp {
         visHalfH: vis.halfH,
         zoom: this.camera.zoom,
       },
-      this.world.vents,
-      this.world.config.ventIntensity
+      frame.vents,
+      frame.ventIntensity
     );
     this.drawAudioScope();
 
-    // Surface newly detected macro-ecological naturalist bulletins unobtrusively
-    const bul = this.world.latestBulletin;
-    if (bul && bul.tick !== this.lastBulletinTick && this.jumpingTicksRemaining === 0) {
+    const bul = frame.latestBulletin;
+    if (bul && bul.tick !== this.lastBulletinTick && !this.sim.isJumping()) {
       this.lastBulletinTick = bul.tick;
       this.showBulletin(bul.title, bul.detail, bul.speciesId);
     }
@@ -1288,12 +1253,11 @@ export class PelagosApp {
     }
 
     if (this.frameCounter % 3 === 0) {
-      this.inspector.update(this.world, inspected, nowMs / 1000);
+      this.inspector.update(frame.inspectedSpeciesName, inspected, nowMs / 1000);
     }
     if (this.frameCounter % 8 === 0) {
-      const livingSpecies = this.world.taxonomy.getLivingClades().length;
-      this.censusEl.innerHTML = `<span class="num">${this.world.creatures.length}</span> organisms &nbsp; <span class="num">${livingSpecies}</span> species &nbsp; Gen <span class="num">${this.world.maxGeneration}</span>`;
-      this.observatory.update(this.world, this.jar, false);
+      this.censusEl.innerHTML = `<span class="num">${frame.creatureCount}</span> organisms &nbsp; <span class="num">${frame.livingSpeciesCount}</span> species &nbsp; Gen <span class="num">${frame.maxGeneration}</span>`;
+      this.observatory.update(this.sim.getObservatory(), this.sim.getPerfStats(), this.jar, false);
     }
 
     requestAnimationFrame(this.loop);

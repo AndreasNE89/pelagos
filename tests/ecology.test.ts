@@ -121,4 +121,24 @@ describe('EcologyDetector & Fossil Record Taxonomy', () => {
     expect(fossils[0].peakPopulation).toBe(11);
     expect(fossils[0].extinctTick).toBe(180);
   });
+
+  it('detects emergent cross-species cleaning station mutualism waves', () => {
+    const tax = new TaxonomyRegistry();
+    const detector = new EcologyDetector();
+    const pts = [makePoint({ tick: 180 }), makePoint({ tick: 210 })];
+
+    const stubCreatures = Array.from({ length: 12 }, (_, idx) => ({
+      symbiontPartnerId: idx < 4 ? (idx % 2 === 0 ? idx + 2 : idx) : null,
+      symbiontRole: idx < 4 ? (idx % 2 === 0 ? 'cleaner' : 'host') : 'none',
+      symbiosisGlow: idx < 4 ? 0.85 : 0,
+      courtshipTargetId: null,
+      draftingFactor: 0,
+      genome: { hue: 155 },
+    })) as unknown as Parameters<EcologyDetector['evaluate']>[4];
+
+    const bulletin = detector.evaluate(210, 3, pts, tax, stubCreatures);
+    expect(bulletin).not.toBeNull();
+    expect(bulletin!.kind).toBe('symbiosis');
+    expect(bulletin!.title).toContain('Cleaning station');
+  });
 });

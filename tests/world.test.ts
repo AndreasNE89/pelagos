@@ -334,4 +334,147 @@ describe('PelagosWorld Simulation & Evolution', () => {
     world.tick = 1800; // ascending past 62%
     expect(world.getDiurnalPhaseLabel()).toBe('Dawn');
   });
+
+  it('forms cross-species symbiotic cleaning stations, heals hosts, honors truce, and logs mutualism edges', () => {
+    const world = new PelagosWorld(7777);
+    world.config.currentProfile = 'none';
+    world.config.ventIntensity = 0;
+    world.config.sunlight = 0;
+
+    const rng = new PRNG(7777);
+    const cleanerG = createArchetypeGenome('grazer', rng);
+    cleanerG.trophic = 0.14;
+    cleanerG.bodyScale = 0.82;
+    cleanerG.ciliaDensity = 0.72;
+    cleanerG.eyeRange = 190;
+    cleanerG.brain.wOut.fill(0);
+    cleanerG.brain.bOut.fill(0);
+
+    const hostG = createArchetypeGenome('predator', rng);
+    hostG.trophic = 0.88;
+    hostG.bodyScale = 1.48;
+    hostG.eyeRange = 180;
+    hostG.brain.wOut.fill(0);
+    hostG.brain.bOut.fill(0);
+
+    const host = world.spawnGenome(hostG, 800, 450)!;
+    const cleaner = world.spawnGenome(cleanerG, 772, 450)!;
+    expect(host.speciesId).not.toBe(cleaner.speciesId);
+
+    host.health = host.maxHealth * 0.52;
+    host.energy = host.maxEnergy * 0.78; // satiated predator honors cleaning truce
+    host.angle = Math.PI; // facing cleaner directly to verify truce suppression
+    host.mateCooldown = 25;
+    cleaner.angle = 0;
+    cleaner.energy = cleaner.maxEnergy * 0.45;
+    cleaner.mateCooldown = 25;
+    const startHostHealth = host.health;
+    const startCleanerHealth = cleaner.health;
+    world.drainEvents();
+
+    let sawSymbiosisEvent = false;
+    let sawMutualBond = false;
+    for (let t = 0; t < 24; t++) {
+      // Keep pair gently in docking range across the test window
+      host.x = 800;
+      host.y = 450;
+      host.vx = 0;
+      host.vy = 0;
+      cleaner.x = 774;
+      cleaner.y = 450;
+      world.step();
+      if (
+        cleaner.symbiontRole === 'cleaner' &&
+        cleaner.symbiontPartnerId === host.id &&
+        host.symbiontRole === 'host' &&
+        host.symbiontPartnerId === cleaner.id
+      ) {
+        sawMutualBond = true;
+      }
+      if (world.drainEvents().some((e) => e.type === 'symbiosis')) {
+        sawSymbiosisEvent = true;
+      }
+    }
+
+    expect(sawMutualBond).toBe(true);
+    expect(sawSymbiosisEvent).toBe(true);
+    expect(host.health).toBeGreaterThan(startHostHealth + 3.5);
+    expect(cleaner.health).toBeGreaterThanOrEqual(startCleanerHealth - 0.1);
+    expect(cleaner.symbiosisCount).toBeGreaterThanOrEqual(1);
+    expect(host.symbiosisCount).toBeGreaterThanOrEqual(1);
+    const edges = world.getFoodWebEdges(8);
+    expect(edges.some((e) => e.kind === 'mutualism' && e.sourceSpeciesId === cleaner.speciesId && e.targetSpeciesId === host.speciesId)).toBe(true);
+  });
+
+  it('captures Biosphere Time Machine epochs and branches alternate timelines via restoreEpoch', () => {
+    const world = new PelagosWorld(20261230);
+    world.loadScenario(getScenarioById('tidepool-dawn'));
+    expect(world.getEpochSummaries().length).toBe(1);
+    const originPop = world.creatures.length;
+
+    world.stepMany(380);
+    const summaries = world.getEpochSummaries();
+    expect(summaries.length).toBeGreaterThanOrEqual(2);
+    expect(world.tick).toBe(380);
+
+    // Modify reef at tick 380, then branch back to Epoch 0 (Origin)
+    world.applyReefTemplate('clear-reefs');
+    expect(world.fluid.solid.every((v) => v === 0)).toBe(true);
+
+    const restored = world.restoreEpoch(0);
+    expect(restored).toBe(true);
+    expect(world.tick).toBe(0);
+    expect(world.creatures.length).toBe(originPop);
+    expect(world.getEpochSummaries().length).toBe(1);
+    // Original Tidepool Dawn basalt reef restored
+    expect(world.fluid.isSolidWorld(412, 355)).toBe(true);
+    expect(world.taxonomy.notes[0].text).toContain('Branched alternate timeline');
+  });
+
+  it('stamps deterministic Reef Blueprint templates and evacuates organisms out of rock', () => {
+    const world = new PelagosWorld(2026);
+    world.loadScenario(getScenarioById('medusa-drift'));
+
+    world.applyReefTemplate('atoll');
+    // Perimeter of the Atoll ring should be solid while center lagoon remains open water
+    expect(world.fluid.isSolidWorld(800, 450)).toBe(false);
+    let solidCount = 0;
+    for (let i = 0; i < world.fluid.solid.length; i++) solidCount += world.fluid.solid[i];
+    expect(solidCount).toBeGreaterThan(80);
+    // Every creature was safely evacuated into open fluid
+    for (const c of world.creatures) {
+      expect(world.fluid.isSolidWorld(c.x, c.y)).toBe(false);
+    }
+
+    world.applyReefTemplate('venturi');
+    expect(world.fluid.isSolidWorld(700, 160)).toBe(true);
+
+    world.applyReefTemplate('archipelago');
+    expect(world.fluid.isSolidWorld(320, 300)).toBe(true);
+
+    world.applyReefTemplate('clear-reefs');
+    expect(world.fluid.solid.every((v) => v === 0)).toBe(true);
+    expect(world.fluid.solidDensity.every((v) => v === 0)).toBe(true);
+  });
+
+  it('evaluates Evolutionary Lab Challenges and persists completions across the experiment run', () => {
+    const world = new PelagosWorld();
+    world.loadScenario(getScenarioById('abyssal-vents'));
+    // Boost a founder's preferredTemp above 32 C threshold (0.58) to verify deterministic completion
+    const clade = world.taxonomy.getLivingClades()[0];
+    clade.founderGenome.preferredTemp = 0.68;
+
+    const challenges = world.getChallenges();
+    expect(challenges.length).toBe(4);
+    const thermo = challenges.find((c) => c.id === 'abyssal-extremophile')!;
+    expect(thermo.completed).toBe(true);
+    expect(thermo.progress).toBe(1);
+
+    // Raising sunlight later keeps the already-earned run milestone lit
+    world.config.sunlight = 1.2;
+    world.config.westSunlightMultiplier = 1.0;
+    world.config.eastSunlightMultiplier = 1.0;
+    const after = world.getChallenges().find((c) => c.id === 'abyssal-extremophile')!;
+    expect(after.completed).toBe(true);
+  });
 });

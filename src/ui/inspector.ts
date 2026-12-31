@@ -1,5 +1,4 @@
 import { BRAIN_INPUTS, BRAIN_OUTPUTS, Creature, Genome } from '../sim/types';
-import { PelagosWorld } from '../sim/world';
 import { MOTOR_LABELS, SENSOR_LABELS } from '../sim/brain';
 import { cloneGenome, getBodyPlanKind, getTrophicGuild } from '../sim/genome';
 import { renderSpecimenPortrait } from '../render/portrait';
@@ -183,7 +182,7 @@ export class SpecimenInspector {
     this.followBtn.textContent = following ? 'Following' : 'Follow';
   }
 
-  update(world: PelagosWorld, creature: Creature | null, timeSec: number): void {
+  update(speciesName: string, creature: Creature | null, timeSec: number): void {
     this.currentCreature = creature;
 
     if (!creature && !this.preserved) {
@@ -194,7 +193,7 @@ export class SpecimenInspector {
     this.root.classList.remove('hidden');
 
     if (creature) {
-      const spName = world.taxonomy.getSpeciesName(creature.speciesId);
+      const spName = speciesName || 'Unknown species';
       this.preserved = {
         speciesName: spName,
         generation: creature.generation,
@@ -224,9 +223,10 @@ export class SpecimenInspector {
       this.healthFill.style.width = `${healthPct}%`;
       this.healthText.textContent = `${healthPct}%`;
 
+      const symSuffix = creature.symbiosisCount > 0 ? `, ${creature.symbiosisCount} cleanings` : '';
       this.vitalsEl.textContent = `Age ${Math.round(creature.age)}s, ${creature.offspringCount} young, ${Math.round(
         Math.hypot(creature.vx, creature.vy)
-      )} μm/s`;
+      )} μm/s${symSuffix}`;
 
       const behav = describeBehavior(creature);
       this.behaviorEl.textContent = behav.label;
@@ -530,6 +530,11 @@ export class SpecimenInspector {
 }
 
 function describeBehavior(c: Creature): { label: string; tone: string } {
+  if (c.symbiontPartnerId !== null && c.symbiosisGlow > 0.18) {
+    return c.symbiontRole === 'cleaner'
+      ? { label: 'Cleaning symbiosis (+energy)', tone: 'teal' }
+      : { label: 'Receiving cleaning (+healing)', tone: 'amber' };
+  }
   if (c.visionLeftThreat + c.visionRightThreat > 0.32) {
     return { label: 'Evading predator', tone: 'warn' };
   }

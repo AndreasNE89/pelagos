@@ -3,12 +3,17 @@ import {
   BRAIN_INPUTS,
   BRAIN_OUTPUTS,
   BodySegment,
+  ChallengeStatus,
   Creature,
   CurrentJet,
   DetritusMote,
   EcologicalBulletin,
+  EpochKeyframe,
+  EpochSummary,
+  FoodWebEdge,
   Genome,
   HydrothermalVent,
+  ReefTemplateId,
   ScenarioDefinition,
   ScenarioWorldBuilder,
   SimEvent,
@@ -37,6 +42,8 @@ import {
 } from './genome';
 import { TaxonomyRegistry } from './taxonomy';
 import { EcologyDetector } from './ecology';
+import { evaluateChallenges } from './challenges';
+import { stampReefTemplate } from './reefTemplates';
 
 const GRID_COLS = 32;
 const GRID_ROWS = 18;
@@ -85,6 +92,8 @@ export class PelagosWorld {
   jets: CurrentJet[] = [];
   pulses: VisualPulse[] = [];
   telemetry: TelemetryPoint[] = [];
+  epochHistory: EpochKeyframe[] = [];
+  completedChallengeIds: Set<string> = new Set();
 
   /** Per-frame events drained by the audio engine & UI. */
   pendingEvents: SimEvent[] = [];
@@ -92,6 +101,18 @@ export class PelagosWorld {
   private nextCreatureId = 1;
   private nextVentId = 1;
   private nextJetId = 1;
+  private lastEpochCaptureTick = -9999;
+  private suppressEpochAutoCapture = false;
+  private foodWebEdges = new Map<
+    string,
+    {
+      sourceId: number;
+      targetId: number;
+      kind: 'predation' | 'mutualism';
+      weight: number;
+      lastTick: number;
+    }
+  >();
 
   // Zero-allocation spatial hash buffers
   private gridHead = new Int32Array(GRID_COLS * GRID_ROWS);
@@ -162,6 +183,10 @@ export class PelagosWorld {
     this.jets = [];
     this.pulses = [];
     this.telemetry = [];
+    this.epochHistory = [];
+    this.completedChallengeIds.clear();
+    this.foodWebEdges.clear();
+    this.lastEpochCaptureTick = 0;
     this.pendingEvents = [];
     this.tick = 0;
     this.simTime = 0;
@@ -254,6 +279,160 @@ export class PelagosWorld {
 
     this.taxonomy.addNote(0, 1, 'milestone', `Experiment "${scenario.name}" initialized with ${this.creatures.length} organisms`);
     this.recordTelemetry();
+    this.captureEpoch('Origin');
+  }
+
+  /** Apply a deterministic hydrodynamic reef blueprint onto the live tank. */
+  applyReefTemplate(templateId: ReefTemplateId): { label: string; relocatedCount: number } {
+    const res = stampReefTemplate(this.fluid, this.creatures, templateId);
+    const noteText =
+      templateId === 'clear-reefs'
+        ? 'Dissolved all basalt reef barriers to open ocean'
+        : `Stamped ${res.label} reef blueprint` +
+          (res.relocatedCount > 0 ? ` (${res.relocatedCount} organisms shifted clear)` : '');
+    this.taxonomy.addNote(this.tick, this.maxGeneration, 'intervention', noteText);
+    return res;
+  }
+
+  /** Evaluate live wet-lab evolutionary challenges for the current experiment run. */
+  getChallenges(): ChallengeStatus[] {
+    return evaluateChallenges({
+      tick: this.tick,
+      config: this.config,
+      creatures: this.creatures,
+      telemetry: this.telemetry,
+      taxonomy: this.taxonomy,
+      completedIds: this.completedChallengeIds,
+    });
+  }
+
+  /** Return top active cross-species predation & mutualism links for the Food-Web readout. */
+  getFoodWebEdges(limit = 8): FoodWebEdge[] {
+    const edges: FoodWebEdge[] = [];
+    for (const rec of this.foodWebEdges.values()) {
+      const src = this.taxonomy.clades.get(rec.sourceId);
+      const tgt = this.taxonomy.clades.get(rec.targetId);
+      if (!src || !tgt) continue;
+      edges.push({
+        sourceSpeciesId: rec.sourceId,
+        targetSpeciesId: rec.targetId,
+        sourceName: src.name,
+        targetName: tgt.name,
+        sourceHue: src.hue,
+        targetHue: tgt.hue,
+        kind: rec.kind,
+        weight: rec.weight,
+        lastTick: rec.lastTick,
+      });
+    }
+    edges.sort((a, b) => b.weight - a.weight);
+    return edges.slice(0, limit);
+  }
+
+  private recordFoodWebEdge(
+    sourceId: number,
+    targetId: number,
+    kind: 'predation' | 'mutualism',
+    delta: number
+  ): void {
+    if (sourceId === targetId) return;
+    const key = `${kind[0]}:${sourceId}:${targetId}`;
+    const existing = this.foodWebEdges.get(key);
+    if (existing) {
+      existing.weight = Math.min(40, existing.weight + delta);
+      existing.lastTick = this.tick;
+    } else {
+      this.foodWebEdges.set(key, {
+        sourceId,
+        targetId,
+        kind,
+        weight: delta,
+        lastTick: this.tick,
+      });
+    }
+  }
+
+  /** Capture a lightweight Biosphere Time Machine keyframe snapshot. */
+  captureEpoch(label?: string): EpochKeyframe {
+    const latest = this.telemetry.length > 0 ? this.telemetry[this.telemetry.length - 1] : null;
+    const living = this.taxonomy.getLivingClades();
+    const top = living[0];
+    const kf: EpochKeyframe = {
+      index: this.epochHistory.length,
+      tick: this.tick,
+      generation: this.maxGeneration,
+      totalPop: this.creatures.length,
+      speciesCount: latest ? latest.speciesCount : living.length,
+      phototrophs: latest?.phototrophs ?? 0,
+      omnivores: latest?.omnivores ?? 0,
+      predators: latest?.predators ?? 0,
+      topSpeciesName: top?.name ?? 'Barren',
+      topSpeciesHue: top?.hue ?? 180,
+      label: label ?? `Gen ${this.maxGeneration}`,
+      snapshot: this.exportSnapshot(),
+    };
+    this.epochHistory.push(kf);
+    // Keep Epoch 0 (Origin) intact and slide intermediate history once above 24 keyframes
+    if (this.epochHistory.length > 24) {
+      this.epochHistory.splice(1, 1);
+      for (let i = 0; i < this.epochHistory.length; i++) {
+        this.epochHistory[i].index = i;
+      }
+    }
+    this.lastEpochCaptureTick = this.tick;
+    return kf;
+  }
+
+  /** Lightweight Time Machine metadata list (omitting heavy snapshot strings). */
+  getEpochSummaries(): EpochSummary[] {
+    return this.epochHistory.map((kf, idx) => ({
+      index: idx,
+      tick: kf.tick,
+      generation: kf.generation,
+      totalPop: kf.totalPop,
+      speciesCount: kf.speciesCount,
+      phototrophs: kf.phototrophs,
+      omnivores: kf.omnivores,
+      predators: kf.predators,
+      topSpeciesName: kf.topSpeciesName,
+      topSpeciesHue: kf.topSpeciesHue,
+      label: kf.label,
+    }));
+  }
+
+  /** Branch an alternate evolutionary timeline starting from a captured historical epoch. */
+  restoreEpoch(index: number): boolean {
+    if (index < 0 || index >= this.epochHistory.length) return false;
+    const kf = this.epochHistory[index];
+    this.epochHistory = this.epochHistory.slice(0, index + 1);
+    this.importSnapshot(kf.snapshot, true);
+    this.lastEpochCaptureTick = this.tick;
+    this.taxonomy.addNote(
+      this.tick,
+      this.maxGeneration,
+      'intervention',
+      `Branched alternate timeline from ${kf.label} (tick ${kf.tick})`
+    );
+    return true;
+  }
+
+  /** Advance many ticks quickly (used by +500 ticks fast-jump), batching epoch captures. */
+  stepMany(count: number, dt = FIXED_DT): void {
+    const prevSuppress = this.suppressEpochAutoCapture;
+    this.suppressEpochAutoCapture = true;
+    try {
+      for (let i = 0; i < count; i++) {
+        this.step(dt);
+        if (i > 0 && i % 250 === 0) {
+          this.captureEpoch();
+        }
+      }
+    } finally {
+      this.suppressEpochAutoCapture = prevSuppress;
+    }
+    if (this.tick - this.lastEpochCaptureTick >= 90) {
+      this.captureEpoch();
+    }
   }
 
   addJet(x: number, y: number, angle: number, strength = 1.0, radius = 56): CurrentJet {
@@ -428,7 +607,7 @@ export class PelagosWorld {
   }
 
   /** Restore a previously saved biosphere snapshot completely. */
-  importSnapshot(snap: WorldSnapshotV1): void {
+  importSnapshot(snap: WorldSnapshotV1, preserveEpochHistory = false): void {
     if (!snap || snap.version !== 1 || !Array.isArray(snap.creatures)) {
       throw new Error('Invalid Pelagos biosphere snapshot');
     }
@@ -443,6 +622,12 @@ export class PelagosWorld {
     this.detritus = [];
     this.pulses = [];
     this.telemetry = [];
+    this.foodWebEdges.clear();
+    if (!preserveEpochHistory) {
+      this.epochHistory = [];
+      this.completedChallengeIds.clear();
+      this.lastEpochCaptureTick = Math.max(0, Math.round(snap.tick || 0));
+    }
     this.pendingEvents = [];
     this.tick = Math.max(0, Math.round(snap.tick || 0));
     this.simTime = Number(snap.simTime || 0);
@@ -501,6 +686,9 @@ export class PelagosWorld {
       `Restored saved biosphere (${this.creatures.length} organisms, Gen ${this.maxGeneration})`
     );
     this.recordTelemetry();
+    if (!preserveEpochHistory) {
+      this.captureEpoch('Restored');
+    }
   }
 
   addVent(x: number, y: number, strength = 1.0, radius = 48): HydrothermalVent | null {
@@ -886,6 +1074,13 @@ export class PelagosWorld {
     if (c.mutagenGlow > 0) c.mutagenGlow = Math.max(0, c.mutagenGlow - dt * 0.85);
     if (c.damageFlash > 0) c.damageFlash = Math.max(0, c.damageFlash - dt * 2.8);
     if (c.courtshipGlow > 0) c.courtshipGlow = Math.max(0, c.courtshipGlow - dt * 0.9);
+    if (c.symbiosisGlow > 0) {
+      c.symbiosisGlow = Math.max(0, c.symbiosisGlow - dt * 1.45);
+      if (c.symbiosisGlow <= 0.02) {
+        c.symbiontPartnerId = null;
+        c.symbiontRole = 'none';
+      }
+    }
     const prevCourtshipTarget = c.courtshipTargetId;
 
     const cosA = Math.cos(c.angle);
@@ -914,6 +1109,8 @@ export class PelagosWorld {
     let mateCandidate: Creature | null = null;
     let courtshipCandidate: Creature | null = null;
     let courtshipBestDist = Infinity;
+    let cleanerHostCandidate: Creature | null = null;
+    let cleanerHostBestDist = Infinity;
 
     const sightR = g.eyeRange;
     const sightR2 = sightR * sightR;
@@ -923,6 +1120,7 @@ export class PelagosWorld {
 
     const cBodyR = 7.5 * g.bodyScale;
     const isPredatory = g.trophic > 0.5;
+    const isCleaner = g.trophic < 0.42 && g.bodyScale < 1.18 && g.ciliaDensity >= 0.22;
     const canReproduceReady = c.energy > g.reproEnergy * 0.78 && c.mateCooldown <= 0 && c.age > 2.2;
 
     for (let dyCell = -cellSpan; dyCell <= cellSpan; dyCell++) {
@@ -960,6 +1158,13 @@ export class PelagosWorld {
                 const sideDot = dirX * rightX + dirY * rightY;
                 const relAngle = Math.atan2(sideDot, forwardDot);
                 const sameSpecies = other.speciesId === c.speciesId;
+                const otherIsReceptiveHost =
+                  isCleaner &&
+                  !sameSpecies &&
+                  (other.genome.bodyScale >= g.bodyScale * 1.16 || other.genome.trophic >= 0.48) &&
+                  (other.health < other.maxHealth * 0.96 || other.energy > other.maxEnergy * 0.52) &&
+                  other.energy > other.maxEnergy * 0.32 &&
+                  (other.symbiontPartnerId === null || other.symbiontPartnerId === c.id);
 
                 if (Math.abs(relAngle) <= g.eyeFov) {
                   const proximity = (1 - dist / sightR) ** 1.25;
@@ -969,6 +1174,7 @@ export class PelagosWorld {
                     (g.trophic - other.genome.trophic > 0.14 || g.bodyScale > other.genome.bodyScale * 1.15);
                   const threatLevel =
                     !sameSpecies &&
+                    !otherIsReceptiveHost &&
                     other.genome.trophic > 0.56 &&
                     (other.genome.trophic - g.trophic > 0.12 || other.genome.bodyScale > g.bodyScale * 1.05);
 
@@ -1009,9 +1215,23 @@ export class PelagosWorld {
                   }
                 }
 
-                // Predation contact check
+                // Predation contact check (injured or satiated hosts honor the cleaning-station truce)
+                const otherIsCleaner =
+                  other.genome.trophic < 0.42 &&
+                  other.genome.bodyScale < 1.18 &&
+                  other.genome.ciliaDensity >= 0.22;
+                const hostAcceptsCleaning =
+                  !sameSpecies &&
+                  otherIsCleaner &&
+                  (c.health < c.maxHealth * 0.94 || c.energy > c.maxEnergy * 0.56) &&
+                  c.energy > c.maxEnergy * 0.3 &&
+                  (g.bodyScale >= other.genome.bodyScale * 1.16 || g.trophic >= 0.48);
+                const cleaningTruce =
+                  (c.symbiontPartnerId === other.id && c.energy > c.maxEnergy * 0.3) ||
+                  hostAcceptsCleaning;
                 if (
                   isPredatory &&
+                  !cleaningTruce &&
                   c.biteCooldown <= 0 &&
                   dist < minDist + 7.0 &&
                   forwardDot > 0.35 &&
@@ -1019,6 +1239,14 @@ export class PelagosWorld {
                   (g.trophic > other.genome.trophic + 0.1 || g.bodyScale > other.genome.bodyScale * 1.12)
                 ) {
                   this.executeBite(c, other);
+                }
+
+                // Cross-species symbiotic cleaning station detection (small agile cleaners tend larger/injured hosts)
+                if (otherIsReceptiveHost && dist < sightR * 0.85) {
+                  if (dist < cleanerHostBestDist) {
+                    cleanerHostBestDist = dist;
+                    cleanerHostCandidate = other;
+                  }
                 }
 
                 // Bioluminescent courtship locking & sexual recombination check (same/close species)
@@ -1142,6 +1370,60 @@ export class PelagosWorld {
       }
     }
     c.courtshipTargetId = nextCourtshipTarget;
+
+    // Cross-species symbiotic cleaning mutualism: cleaner approaches host flank, grooms epibionts for energy, heals host
+    if (cleanerHostCandidate !== null && threatMag < 0.42) {
+      const host = cleanerHostCandidate;
+      const hdx = host.x - c.x;
+      const hdy = host.y - c.y;
+      const hd = Math.hypot(hdx, hdy);
+      const dockRadius = cBodyR + 7.5 * host.genome.bodyScale + 26;
+      if (hd > 1) {
+        const invHd = 1 / hd;
+        if (hd > dockRadius * 0.72) {
+          socialTurn += (cosA * hdy - sinA * hdx) * invHd * 1.45;
+          socialPushX += hdx * invHd * 18;
+          socialPushY += hdy * invHd * 18;
+        }
+      }
+      if (hd <= dockRadius) {
+        const isNewBond = c.symbiontPartnerId !== host.id || c.symbiosisGlow < 0.08;
+        c.symbiontPartnerId = host.id;
+        c.symbiontRole = 'cleaner';
+        c.symbiosisGlow = Math.min(1, c.symbiosisGlow + dt * 3.8);
+        host.symbiontPartnerId = c.id;
+        host.symbiontRole = 'host';
+        host.symbiosisGlow = Math.min(1, host.symbiosisGlow + dt * 3.8);
+
+        // Smooth station-keeping alongside host body
+        c.vx += (host.vx - c.vx) * Math.min(1, dt * 2.8);
+        c.vy += (host.vy - c.vy) * Math.min(1, dt * 2.8);
+
+        // Mutualistic exchange: cleaner feeds on epibionts, host rapidly regenerates health
+        c.energy = Math.min(c.maxEnergy, c.energy + 6.8 * dt);
+        c.foodConsumed += 0.04 * dt;
+        host.health = Math.min(host.maxHealth, host.health + 10.5 * dt);
+        host.biolumFlash = Math.min(1, Math.max(host.biolumFlash, 0.35 * host.symbiosisGlow));
+
+        if (isNewBond) {
+          c.symbiosisCount++;
+          host.symbiosisCount++;
+          const mx = (c.x + host.x) * 0.5;
+          const my = (c.y + host.y) * 0.5;
+          this.pushPulse(mx, my, 36, 152, 'symbiosis');
+          this.pendingEvents.push({
+            type: 'symbiosis',
+            x: mx,
+            y: my,
+            hue: 152,
+            intensity: 0.6,
+          });
+          this.recordFoodWebEdge(c.speciesId, host.speciesId, 'mutualism', 1.0);
+        } else if (this.tick % 15 === (c.id % 15)) {
+          this.recordFoodWebEdge(c.speciesId, host.speciesId, 'mutualism', 0.35);
+        }
+      }
+    }
 
     c.swimDrive = thrustDrive + burstDrive * 0.65;
     c.turnDrive = turnDrive;
@@ -1444,6 +1726,7 @@ export class PelagosWorld {
     predator.foodConsumed += gained * 0.01;
 
     // Release alarm pheromone burst & predation shock ripple
+    this.recordFoodWebEdge(predator.speciesId, prey.speciesId, 'predation', prey.health <= 0 ? 1.5 : 0.45);
     this.fluid.addPheromoneB(prey.x, prey.y, 0.72, 34);
     this.pushPulse(prey.x, prey.y, 32, 12, 'bite');
     this.pendingEvents.push({
@@ -1588,6 +1871,10 @@ export class PelagosWorld {
       courtshipTargetId: null,
       courtshipGlow: 0,
       draftingFactor: 0,
+      symbiontPartnerId: null,
+      symbiontRole: 'none',
+      symbiosisGlow: 0,
+      symbiosisCount: 0,
       brainState: new Float32Array(genome.brain.hiddenCount),
       lastInputs: new Float32Array(BRAIN_INPUTS),
       lastOutputs: new Float32Array(BRAIN_OUTPUTS),
@@ -1791,6 +2078,30 @@ export class PelagosWorld {
 
     if (this.telemetry.length > 240) {
       this.telemetry.shift();
+    }
+
+    // Decay and prune rolling Food-Web interaction edges so readout reflects live ecology
+    for (const [key, rec] of this.foodWebEdges.entries()) {
+      rec.weight *= 0.94;
+      const src = this.taxonomy.clades.get(rec.sourceId);
+      const tgt = this.taxonomy.clades.get(rec.targetId);
+      if (
+        rec.weight < 0.12 ||
+        this.tick - rec.lastTick > 900 ||
+        !src ||
+        !tgt ||
+        (src.livingCount === 0 && tgt.livingCount === 0)
+      ) {
+        this.foodWebEdges.delete(key);
+      }
+    }
+
+    // Evaluate evolutionary challenges so completions persist immediately across ticks
+    this.getChallenges();
+
+    // Auto-capture periodic Biosphere Time Machine keyframes
+    if (!this.suppressEpochAutoCapture && this.tick - this.lastEpochCaptureTick >= 180) {
+      this.captureEpoch();
     }
 
     // Evaluate macro-ecological transitions and record naturalist bulletins

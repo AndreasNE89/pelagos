@@ -1,4 +1,5 @@
 import { FluidField } from '../sim/fluid';
+import { packFluidBuffers } from '../sim/framePacker';
 import { OpticalMode } from '../sim/types';
 import { Camera } from './camera';
 import { clamp } from '../sim/prng';
@@ -465,43 +466,26 @@ export class WebGLFluidRenderer {
       return;
     }
 
-    // Pack fluid fields cleanly into two compact RGBA8 buffers
-    const size = fluid.size;
-    const n = fluid.nutrients;
-    const pA = fluid.pheromoneA;
-    const pB = fluid.pheromoneB;
-    const temp = fluid.temp;
-    const u = fluid.u;
-    const v = fluid.v;
-    const curl = fluid.curl;
-    const solidDensity = fluid.solidDensity;
-    const biofilm = fluid.biofilm;
-    const bufA = this.bufA;
-    const bufB = this.bufB;
-    const bufBio = this.bufBio;
+    packFluidBuffers(fluid, this.bufA, this.bufB, this.bufBio);
+    this.renderPacked(this.bufA, this.bufB, this.bufBio, camera, mode, timeSec, sunWest, sunEast);
+  }
 
-    for (let k = 0; k < size; k++) {
-      const o = k << 2;
-      const vn = n[k] * (1 / 2.2);
-      const va = pA[k] * (1 / 1.6);
-      const vb = pB[k] * (1 / 1.6);
-      const vt = temp[k];
-      bufA[o] = vn <= 0 ? 0 : vn >= 1 ? 255 : (vn * 255 + 0.5) | 0;
-      bufA[o + 1] = va <= 0 ? 0 : va >= 1 ? 255 : (va * 255 + 0.5) | 0;
-      bufA[o + 2] = vb <= 0 ? 0 : vb >= 1 ? 255 : (vb * 255 + 0.5) | 0;
-      bufA[o + 3] = vt <= 0 ? 0 : vt >= 1 ? 255 : (vt * 255 + 0.5) | 0;
-
-      const vu = u[k] * (1 / 140) + 0.5;
-      const vv = v[k] * (1 / 140) + 0.5;
-      const vc = curl[k] * (1 / 4.5) + 0.5;
-      const vs = solidDensity[k];
-      bufB[o] = vu <= 0 ? 0 : vu >= 1 ? 255 : (vu * 255 + 0.5) | 0;
-      bufB[o + 1] = vv <= 0 ? 0 : vv >= 1 ? 255 : (vv * 255 + 0.5) | 0;
-      bufB[o + 2] = vc <= 0 ? 0 : vc >= 1 ? 255 : (vc * 255 + 0.5) | 0;
-      bufB[o + 3] = vs <= 0 ? 0 : vs >= 1 ? 255 : (vs * 255 + 0.5) | 0;
-
-      const bio = biofilm[k];
-      bufBio[k] = bio <= 0 ? 0 : bio >= 1 ? 255 : (bio * 255 + 0.5) | 0;
+  /**
+   * Render directly from pre-packed GPU RGBA8 + R8 buffers (zero-copy Web Worker path).
+   */
+  renderPacked(
+    bufA: Uint8Array,
+    bufB: Uint8Array,
+    bufBio: Uint8Array,
+    camera: Camera,
+    mode: OpticalMode,
+    timeSec: number,
+    sunWest: number,
+    sunEast: number
+  ): void {
+    if (!this.gl || !this.program || !this.texA || !this.texB) {
+      this.renderFallbackPacked(bufA, bufB, mode);
+      return;
     }
 
     const gl = this.gl;
@@ -538,6 +522,28 @@ export class WebGLFluidRenderer {
     gl.uniform1f(this.uSunEastLoc, sunEast);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  private renderFallbackPacked(bufA: Uint8Array, bufB: Uint8Array, mode: OpticalMode): void {
+    const ctx = this.fallback2d;
+    if (!ctx) return;
+    ctx.fillStyle = mode === 'thermal' ? '#0b1526' : '#061018';
+    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    const cw = this.canvas.width / this.cols;
+    const ch = this.canvas.height / this.rows;
+    for (let j = 0; j < this.rows; j++) {
+      for (let i = 0; i < this.cols; i++) {
+        const o = (j * this.cols + i) << 2;
+        if (bufB[o + 3] >= 128) {
+          ctx.fillStyle = '#1b262f';
+          ctx.fillRect(i * cw, j * ch, cw + 1, ch + 1);
+        } else if (bufA[o] > 30) {
+          const a = clamp((bufA[o] / 255) * 0.45, 0, 0.45);
+          ctx.fillStyle = `rgba(88, 201, 185, ${a.toFixed(3)})`;
+          ctx.fillRect(i * cw, j * ch, cw + 1, ch + 1);
+        }
+      }
+    }
   }
 
   private renderFallback(fluid: FluidField, mode: OpticalMode): void {

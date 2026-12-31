@@ -13,6 +13,7 @@ const COOLDOWNS: Record<EcologyEventKind, number> = {
   'extinction-wave': 750,
   dominance: 900,
   swarm: 600,
+  symbiosis: 660,
 };
 
 /**
@@ -184,7 +185,31 @@ export class EcologyDetector {
       }
     }
 
-    // 6. Collective bioluminescent swarm / schooling alignment peak
+    // 6. Symbiotic cleaning station wave (cross-species mutualism)
+    if (creatures.length >= 10 && this.isReady('symbiosis', tick)) {
+      let cleaners = 0;
+      let hosts = 0;
+      for (let i = 0; i < creatures.length; i++) {
+        const c = creatures[i];
+        if (c.symbiontPartnerId !== null && c.symbiosisGlow > 0.25) {
+          if (c.symbiontRole === 'cleaner') cleaners++;
+          else if (c.symbiontRole === 'host') hosts++;
+        }
+      }
+      const activePairs = Math.min(cleaners, hosts);
+      if (activePairs >= 2) {
+        return this.fire(
+          'symbiosis',
+          'Cleaning station mutualism',
+          `${activePairs} cross-species cleaner–host pairs exchanging grooming for metabolic energy`,
+          tick,
+          maxGeneration,
+          152
+        );
+      }
+    }
+
+    // 7. Collective bioluminescent swarm / schooling alignment peak
     if (creatures.length >= 16 && this.isReady('swarm', tick)) {
       let courting = 0;
       let drafting = 0;

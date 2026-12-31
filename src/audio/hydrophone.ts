@@ -98,6 +98,7 @@ export class HydrophoneAudio {
   private lastChimeTime = 0;
   private lastMedusaTime = 0;
   private lastCourtshipTime = 0;
+  private lastSymbiosisTime = 0;
   private lastEcologyTime = 0;
 
   // Pentatonic-just harmonic ratios (D minor / Dorian pelagic scale)
@@ -335,6 +336,9 @@ export class HydrophoneAudio {
       } else if (ev.type === 'courtship' && now - this.lastCourtshipTime > 0.9) {
         this.playCourtshipInterval(ev.hue, spatial.pan, spatial.gain);
         this.lastCourtshipTime = now;
+      } else if (ev.type === 'symbiosis' && now - this.lastSymbiosisTime > 0.85) {
+        this.playSymbiosisChime(spatial.pan, spatial.gain);
+        this.lastSymbiosisTime = now;
       } else if (ev.type === 'birth' && now - this.lastChimeTime > 0.42) {
         this.playDropletChime(ev.hue, ev.intensity * 0.55 * spatial.gain, spatial.pan);
         this.lastChimeTime = now;
@@ -425,6 +429,29 @@ export class HydrophoneAudio {
       this.routeWetDry(g, pan);
       osc.start(start);
       osc.stop(start + 1.0);
+    }
+  }
+
+  private playSymbiosisChime(pan: number, gainScale = 1): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Warm pelagic major-sixth dyad (D4 -> B4) signaling cross-species cleaning mutualism
+    const notes = [293.66, 493.88];
+    for (let i = 0; i < notes.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = notes[i];
+
+      const g = this.ctx.createGain();
+      const start = now + i * 0.075;
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(clamp(0.045 * gainScale, 0.008, 0.06), start + 0.04);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 0.85);
+
+      osc.connect(g);
+      this.routeWetDry(g, pan);
+      osc.start(start);
+      osc.stop(start + 0.9);
     }
   }
 

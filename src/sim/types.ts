@@ -133,6 +133,10 @@ export interface Creature {
   courtshipTargetId: number | null;
   courtshipGlow: number;
   draftingFactor: number;
+  symbiontPartnerId: number | null;
+  symbiontRole: 'none' | 'cleaner' | 'host';
+  symbiosisGlow: number;
+  symbiosisCount: number;
 
   /** Live neural state buffers for simulation + real-time Inspector visualization */
   brainState: Float32Array;
@@ -193,7 +197,7 @@ export interface VisualPulse {
   maxRadius: number;
   hue: number;
   alpha: number;
-  kind: 'birth' | 'bite' | 'mutagen' | 'speciation' | 'death' | 'jetpulse' | 'courtship';
+  kind: 'birth' | 'bite' | 'mutagen' | 'speciation' | 'death' | 'jetpulse' | 'courtship' | 'symbiosis';
   /** Optional orientation angle (radians) for directional pulses such as medusa vortex rings. */
   angle?: number;
 }
@@ -230,7 +234,8 @@ export type EcologyEventKind =
   | 'cascade'
   | 'extinction-wave'
   | 'dominance'
-  | 'swarm';
+  | 'swarm'
+  | 'symbiosis';
 
 export interface EcologicalBulletin {
   kind: EcologyEventKind;
@@ -283,11 +288,69 @@ export interface WorldConfig {
 }
 
 export interface SimEvent {
-  type: 'birth' | 'speciation' | 'predation' | 'extinction' | 'mutagen' | 'medusa' | 'courtship' | 'ecology';
+  type:
+    | 'birth'
+    | 'speciation'
+    | 'predation'
+    | 'extinction'
+    | 'mutagen'
+    | 'medusa'
+    | 'courtship'
+    | 'symbiosis'
+    | 'ecology';
   x: number;
   y: number;
   hue: number;
   intensity: number;
+}
+
+export type ReefTemplateId = 'atoll' | 'venturi' | 'archipelago' | 'clear-reefs';
+
+export interface FoodWebEdge {
+  sourceSpeciesId: number;
+  targetSpeciesId: number;
+  sourceName: string;
+  targetName: string;
+  sourceHue: number;
+  targetHue: number;
+  kind: 'predation' | 'mutualism';
+  weight: number;
+  lastTick: number;
+}
+
+export interface EpochSummary {
+  index: number;
+  tick: number;
+  generation: number;
+  totalPop: number;
+  speciesCount: number;
+  phototrophs: number;
+  omnivores: number;
+  predators: number;
+  topSpeciesName: string;
+  topSpeciesHue: number;
+  label: string;
+}
+
+export interface EpochKeyframe extends EpochSummary {
+  snapshot: WorldSnapshotV1;
+}
+
+export interface ChallengeStatus {
+  id: string;
+  title: string;
+  description: string;
+  progress: number;
+  progressLabel: string;
+  completed: boolean;
+  hue: number;
+}
+
+export interface SimPerfStats {
+  fps: number;
+  simMsPerTick: number;
+  mode: 'worker' | 'main';
+  pendingFrames: number;
 }
 
 export interface SavedSpecimen {

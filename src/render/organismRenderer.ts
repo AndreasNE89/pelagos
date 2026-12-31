@@ -1,5 +1,24 @@
-import { PelagosWorld } from '../sim/world';
-import { Creature, OpticalMode, TRAIL_CAPACITY, ToolId, WORLD_HEIGHT, WORLD_WIDTH } from '../sim/types';
+import {
+  CREATURE_STRIDE,
+  DETRITUS_STRIDE,
+  MAX_RENDER_SEGMENTS,
+  RenderFramePacket,
+  SEGMENT_STRIDE,
+  TRAIL_STRIDE,
+  isPackedFluidSolid,
+  samplePackedFluidVelocity,
+} from '../sim/framePacker';
+import {
+  BRAIN_INPUTS,
+  BRAIN_OUTPUTS,
+  BodySegment,
+  Creature,
+  Genome,
+  OpticalMode,
+  ToolId,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+} from '../sim/types';
 import { Camera } from './camera';
 import { drawArticulatedOrganism } from './portrait';
 
@@ -27,11 +46,50 @@ export interface OverlayState {
   mode: OpticalMode;
 }
 
+/** Create a zero-allocation reusable visual genome shell hydrated from packed worker floats. */
+function createVisualGenomeShell(): Genome {
+  return {
+    bodyPlan: 0,
+    wingSpan: 0,
+    tentacleCount: 0,
+    segmentCount: 4,
+    bodyScale: 1,
+    aspectRatio: 1,
+    taper: 0.5,
+    flagellumLength: 0.6,
+    ciliaDensity: 0.5,
+    spineArmor: 0,
+    trophic: 0.2,
+    eyeRange: 100,
+    eyeFov: 1.2,
+    chemoGain: 1,
+    photophore: 0.5,
+    preferredTemp: 0.25,
+    tempTolerance: 0.25,
+    reproEnergy: 120,
+    offspringShare: 0.45,
+    cpgFreq: 1.8,
+    hue: 170,
+    iridescence: 0.5,
+    membraneAlpha: 0.6,
+    brain: {
+      hiddenCount: 6,
+      wIn: new Float32Array(6 * BRAIN_INPUTS),
+      wRec: new Float32Array(36),
+      wOut: new Float32Array(BRAIN_OUTPUTS * 6),
+      bHidden: new Float32Array(6),
+      bOut: new Float32Array(BRAIN_OUTPUTS),
+      tau: new Float32Array(6),
+    },
+  };
+}
+
 /**
  * High-DPI Canvas2D biological & microscopy overlay layered seamlessly above WebGL2 fluid optics.
- * Renders advected marine snow motes, tactile drifting detritus flakes, hydrothermal vent chimneys,
- * directional current jets, optional motion ribbon trails, articulated organisms (polychaetes,
- * winged pteropods, pulsing medusae), biological pulses, vision cones, reticle, and scale bar.
+ * Renders directly from zero-copy packed RenderFramePacket typed arrays with zero per-frame object GC:
+ * advected marine snow motes, tactile detritus flakes, hydrothermal vents, current jets, motion trails,
+ * bioluminescent courtship filaments, cross-species symbiotic cleaning stations, articulated organisms,
+ * biological pulses, vision cones, optical reticle, and calibrated scale bar.
  */
 export class OrganismRenderer {
   private canvas: HTMLCanvasElement;
@@ -39,13 +97,27 @@ export class OrganismRenderer {
   private dpr = 1;
   private motes: PlanktonMote[] = [];
   private tmpVel = { x: 0, y: 0 };
-  private creatureById: Map<number, Creature> = new Map();
+  private creatureIdxById: Map<number, number> = new Map();
+
+  // Reusable zero-allocation scratch shells hydrated in-place from packed Float32Arrays
+  private visualGenome: Genome = createVisualGenomeShell();
+  private segPool: BodySegment[] = Array.from({ length: MAX_RENDER_SEGMENTS }, () => ({
+    x: 0,
+    y: 0,
+    angle: 0,
+    radius: 4,
+  }));
+  private segSlices: BodySegment[][] = [];
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Could not initialize 2D overlay canvas context');
     this.ctx = ctx;
+
+    for (let len = 0; len <= MAX_RENDER_SEGMENTS; len++) {
+      this.segSlices.push(this.segPool.slice(0, len));
+    }
 
     for (let i = 0; i < 260; i++) {
       const x = Math.random() * WORLD_WIDTH;
@@ -73,7 +145,7 @@ export class OrganismRenderer {
     }
   }
 
-  render(world: PelagosWorld, camera: Camera, overlay: OverlayState, dt: number): void {
+  render(frame: RenderFramePacket, camera: Camera, overlay: OverlayState, dt: number): void {
     const ctx = this.ctx;
     const w = this.canvas.width;
     const h = this.canvas.height;
@@ -84,7 +156,6 @@ export class OrganismRenderer {
     const tx = camera.viewWidth * 0.5 * this.dpr - camera.x * scale;
     const ty = camera.viewHeight * 0.5 * this.dpr - camera.y * scale;
 
-    // Visible world frustum with margin for fast off-screen culling when zoomed in
     const halfVisW = (camera.viewWidth * 0.5) / camera.getScale() + 85;
     const halfVisH = (camera.viewHeight * 0.5) / camera.getScale() + 85;
     const visMinX = camera.x - halfVisW;
@@ -96,83 +167,121 @@ export class OrganismRenderer {
     ctx.setTransform(scale, 0, 0, scale, tx, ty);
 
     // 1. Suspended flow-advected marine snow & hydrodynamic tracer motes
-    this.stepAndDrawMotes(ctx, world, overlay.mode, dt);
+    this.stepAndDrawMotes(ctx, frame, overlay.mode, dt);
 
     // 1b. Tactile drifting organic detritus / phytoplankton food particles
-    this.drawDetritus(ctx, world, visMinX, visMaxX, visMinY, visMaxY);
+    this.drawDetritus(ctx, frame, visMinX, visMaxX, visMinY, visMaxY);
 
     // 2. Hydrothermal vent chimneys & persistent directional current jets
-    this.drawVents(ctx, world);
-    this.drawJets(ctx, world);
+    this.drawVents(ctx, frame);
+    this.drawJets(ctx, frame);
 
-    // 3. Biological event ripples (mitosis, speciation, predation, UV mutagen)
-    this.drawPulses(ctx, world);
+    // 3. Biological event ripples (mitosis, speciation, predation, UV mutagen, symbiosis)
+    this.drawPulses(ctx, frame);
 
     // 3b. Optional bioluminescent motion ribbon trails
-    if (overlay.showTrails) {
-      this.drawMotionTrails(ctx, world, visMinX, visMaxX, visMinY, visMaxY);
+    if (overlay.showTrails && frame.trailsPacked) {
+      this.drawMotionTrails(ctx, frame, visMinX, visMaxX, visMinY, visMaxY);
     }
 
-    // 3c. Gossamer bioluminescent courtship filaments connecting compatible courting pairs
-    this.drawCourtshipLinks(ctx, world, visMinX, visMaxX, visMinY, visMaxY);
+    // 3c. Inter-organism bioluminescent courtship filaments & cross-species symbiotic cleaning stations
+    this.drawSocialLinks(ctx, frame, visMinX, visMaxX, visMinY, visMaxY);
 
-    // 4. All visible articulated organisms (gradient-free fast tank mode except zoomed/selected specimens!)
-    let selected: Creature | null = null;
+    // 4. All visible articulated organisms hydrated zero-alloc from packed buffers
     const highlightSp = overlay.highlightSpeciesId;
     const useFastTank = camera.zoom < 1.85;
+    const cBuf = frame.buffers.creatures;
+    const sBuf = frame.buffers.segments;
+    const g = this.visualGenome;
 
-    for (let i = 0; i < world.creatures.length; i++) {
-      const c = world.creatures[i];
-      const isSelected = c.id === overlay.selectedCreatureId;
-      if (isSelected) {
-        selected = c;
-      }
-      if (c.x < visMinX || c.x > visMaxX || c.y < visMinY || c.y > visMaxY) {
+    for (let i = 0; i < frame.creatureCount; i++) {
+      const o = i * CREATURE_STRIDE;
+      const cx = cBuf[o + 2];
+      const cy = cBuf[o + 3];
+      if (cx < visMinX || cx > visMaxX || cy < visMinY || cy > visMaxY) {
         continue;
       }
 
-      let neuralSum = 0;
-      const hs = c.brainState;
-      for (let k = 0; k < hs.length; k++) neuralSum += Math.abs(Math.tanh(hs[k]));
-      const neuralPulse = hs.length > 0 ? neuralSum / hs.length : 0.3;
+      const id = cBuf[o];
+      const speciesId = cBuf[o + 1];
+      const angle = cBuf[o + 4];
+      const phase = cBuf[o + 5];
+      const swimDrive = cBuf[o + 6];
+      const biolumFlash = cBuf[o + 7];
+      const energyRatio = cBuf[o + 8];
+      const mutagenGlow = cBuf[o + 9];
+      const damageFlash = cBuf[o + 10];
+      const neuralPulse = cBuf[o + 11];
+      const draftingFactor = cBuf[o + 14];
+      const symbiosisGlow = cBuf[o + 17];
+      const isSelected = id === overlay.selectedCreatureId;
 
-      drawArticulatedOrganism(ctx, c.genome, c.segments, {
-        phase: c.phase,
-        swimDrive: c.swimDrive,
-        biolumFlash: c.biolumFlash,
-        energyRatio: c.energy / Math.max(1, c.maxEnergy),
-        mutagenGlow: c.mutagenGlow,
-        damageFlash: c.damageFlash,
+      g.bodyPlan = cBuf[o + 18];
+      g.wingSpan = cBuf[o + 19];
+      g.tentacleCount = cBuf[o + 20];
+      const segLen = Math.max(1, Math.min(MAX_RENDER_SEGMENTS, cBuf[o + 21] | 0));
+      g.segmentCount = segLen;
+      g.bodyScale = cBuf[o + 22];
+      g.aspectRatio = cBuf[o + 23];
+      g.taper = cBuf[o + 24];
+      g.flagellumLength = cBuf[o + 25];
+      g.ciliaDensity = cBuf[o + 26];
+      g.spineArmor = cBuf[o + 27];
+      g.trophic = cBuf[o + 28];
+      g.chemoGain = cBuf[o + 29];
+      g.photophore = cBuf[o + 30];
+      g.hue = cBuf[o + 31];
+      g.iridescence = cBuf[o + 32];
+      g.membraneAlpha = cBuf[o + 33];
+
+      const segBase = i * MAX_RENDER_SEGMENTS * SEGMENT_STRIDE;
+      const segs = this.segSlices[segLen];
+      for (let s = 0; s < segLen; s++) {
+        const so = segBase + s * SEGMENT_STRIDE;
+        segs[s].x = sBuf[so];
+        segs[s].y = sBuf[so + 1];
+        segs[s].angle = sBuf[so + 2];
+        segs[s].radius = sBuf[so + 3];
+      }
+
+      drawArticulatedOrganism(ctx, g, segs, {
+        phase,
+        swimDrive,
+        biolumFlash: Math.min(1, biolumFlash + symbiosisGlow * 0.25),
+        energyRatio,
+        mutagenGlow,
+        damageFlash,
         neuralPulse,
         fastTankMode: useFastTank && !isSelected,
       });
 
-      if (camera.zoom >= 1.25 && c.draftingFactor > 0.25) {
-        const bowR = 12 * c.genome.bodyScale;
+      // Subtle hydrodynamic bow-wave arc when drafting in a conspecific slipstream
+      if (camera.zoom >= 1.25 && draftingFactor > 0.25) {
+        const bowR = 12 * g.bodyScale;
         ctx.save();
-        ctx.strokeStyle = `rgba(156, 236, 232, ${(c.draftingFactor * 0.42).toFixed(3)})`;
+        ctx.strokeStyle = `rgba(156, 236, 232, ${(draftingFactor * 0.42).toFixed(3)})`;
         ctx.lineWidth = Math.max(0.8, 1.3 / camera.zoom);
         ctx.beginPath();
-        ctx.arc(c.x, c.y, bowR, c.angle - 0.72, c.angle + 0.72);
+        ctx.arc(cx, cy, bowR, angle - 0.72, angle + 0.72);
         ctx.stroke();
         ctx.restore();
       }
 
-      if (highlightSp !== null && c.speciesId === highlightSp) {
+      if (highlightSp !== null && speciesId === highlightSp) {
         ctx.save();
         ctx.strokeStyle = 'rgba(229, 169, 76, 0.78)';
         ctx.lineWidth = 1.6 / camera.zoom;
         ctx.setLineDash([4 / camera.zoom, 3 / camera.zoom]);
         ctx.beginPath();
-        ctx.arc(c.x, c.y, 18 * c.genome.bodyScale, 0, Math.PI * 2);
+        ctx.arc(cx, cy, 18 * g.bodyScale, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }
     }
 
     // 5. Inspected specimen vision cones & precision brass-ivory optical reticle
-    if (selected) {
-      this.drawSpecimenReticle(ctx, world, selected, camera);
+    if (frame.inspectedCreature && frame.inspectedCreature.id === overlay.selectedCreatureId) {
+      this.drawSpecimenReticle(ctx, frame.inspectedCreature, frame.inspectedSpeciesName, camera);
     }
 
     // 6. Active wet-lab tool brush indicator
@@ -182,17 +291,19 @@ export class OrganismRenderer {
 
     ctx.restore();
 
-    // 7. Calibrated screen-space optical scale bar + subtle diurnal illumination phase (bottom-left)
-    this.drawScaleBar(ctx, camera, world);
+    // 7. Calibrated screen-space optical scale bar + diurnal illumination phase
+    this.drawScaleBar(ctx, camera, frame);
   }
 
   private stepAndDrawMotes(
     ctx: CanvasRenderingContext2D,
-    world: PelagosWorld,
+    frame: RenderFramePacket,
     mode: OpticalMode,
     dt: number
   ): void {
-    const fluid = world.fluid;
+    const bufB = frame.buffers.bufB;
+    const cols = frame.fluidCols;
+    const rows = frame.fluidRows;
     const boost = mode === 'hydrodynamics' ? 1.85 : 1.0;
 
     ctx.save();
@@ -202,7 +313,7 @@ export class OrganismRenderer {
       m.px = m.x;
       m.py = m.y;
 
-      fluid.sampleVelocity(m.x, m.y, this.tmpVel);
+      samplePackedFluidVelocity(bufB, cols, rows, m.x, m.y, this.tmpVel);
       m.x += this.tmpVel.x * dt * 1.15;
       m.y += this.tmpVel.y * dt * 1.15;
       m.age += dt;
@@ -213,7 +324,7 @@ export class OrganismRenderer {
         m.x > WORLD_WIDTH - 16 ||
         m.y < 16 ||
         m.y > WORLD_HEIGHT - 16 ||
-        fluid.isSolidWorld(m.x, m.y)
+        isPackedFluidSolid(bufB, cols, rows, m.x, m.y)
       ) {
         m.x = 24 + Math.random() * (WORLD_WIDTH - 48);
         m.y = 24 + Math.random() * (WORLD_HEIGHT - 48);
@@ -250,36 +361,43 @@ export class OrganismRenderer {
 
   private drawDetritus(
     ctx: CanvasRenderingContext2D,
-    world: PelagosWorld,
+    frame: RenderFramePacket,
     minX: number,
     maxX: number,
     minY: number,
     maxY: number
   ): void {
-    const list = world.detritus;
-    if (list.length === 0) return;
-    for (let i = 0; i < list.length; i++) {
-      const m = list[i];
-      if (m.x < minX || m.x > maxX || m.y < minY || m.y > maxY) continue;
-      const lifeFade = Math.min(1, m.age * 2.2) * Math.min(1, (m.maxAge - m.age) * 0.25);
+    const count = frame.detritusCount;
+    if (count === 0) return;
+    const dBuf = frame.buffers.detritus;
+    for (let i = 0; i < count; i++) {
+      const o = i * DETRITUS_STRIDE;
+      const mx = dBuf[o];
+      const my = dBuf[o + 1];
+      if (mx < minX || mx > maxX || my < minY || my > maxY) continue;
+      const r = dBuf[o + 2];
+      const hue = Math.round(dBuf[o + 3]);
+      const age = dBuf[o + 4];
+      const maxAge = dBuf[o + 5];
+      const lifeFade = Math.min(1, age * 2.2) * Math.min(1, (maxAge - age) * 0.25);
       if (lifeFade <= 0.02) continue;
-      const h = Math.round(m.hue);
-      ctx.fillStyle = `hsla(${h}, 72%, 74%, ${(0.58 * lifeFade).toFixed(2)})`;
+
+      ctx.fillStyle = `hsla(${hue}, 72%, 74%, ${(0.58 * lifeFade).toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(m.x, m.y, m.radius, 0, Math.PI * 2);
+      ctx.arc(mx, my, r, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = `hsla(${h}, 86%, 84%, ${(0.18 * lifeFade).toFixed(2)})`;
+      ctx.fillStyle = `hsla(${hue}, 86%, 84%, ${(0.18 * lifeFade).toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(m.x, m.y, m.radius * 2.3, 0, Math.PI * 2);
+      ctx.arc(mx, my, r * 2.3, 0, Math.PI * 2);
       ctx.fill();
     }
   }
 
-  private drawJets(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {
-    const t = world.simTime;
-    for (let i = 0; i < world.jets.length; i++) {
-      const j = world.jets[i];
+  private drawJets(ctx: CanvasRenderingContext2D, frame: RenderFramePacket): void {
+    const t = frame.simTime;
+    for (let i = 0; i < frame.jets.length; i++) {
+      const j = frame.jets[i];
       ctx.save();
       ctx.translate(j.x, j.y);
       ctx.rotate(j.angle);
@@ -312,41 +430,46 @@ export class OrganismRenderer {
 
   private drawMotionTrails(
     ctx: CanvasRenderingContext2D,
-    world: PelagosWorld,
+    frame: RenderFramePacket,
     minX: number,
     maxX: number,
     minY: number,
     maxY: number
   ): void {
+    const cBuf = frame.buffers.creatures;
+    const tBuf = frame.buffers.trails;
     ctx.lineCap = 'round';
-    for (let i = 0; i < world.creatures.length; i++) {
-      const c = world.creatures[i];
-      const count = c.trailCount;
-      if (count < 3) continue;
-      if (c.x < minX - 120 || c.x > maxX + 120 || c.y < minY - 120 || c.y > maxY + 120) continue;
 
-      const start = (c.trailHead - count + TRAIL_CAPACITY) % TRAIL_CAPACITY;
-      const hue = Math.round(c.genome.hue);
-      let prevIdx = start;
+    for (let i = 0; i < frame.creatureCount; i++) {
+      const tBase = i * TRAIL_STRIDE;
+      const count = tBuf[tBase] | 0;
+      if (count < 3) continue;
+
+      const o = i * CREATURE_STRIDE;
+      const cx = cBuf[o + 2];
+      const cy = cBuf[o + 3];
+      if (cx < minX - 120 || cx > maxX + 120 || cy < minY - 120 || cy > maxY + 120) continue;
+
+      const scale = cBuf[o + 22];
+      const hue = Math.round(cBuf[o + 31]);
+
       for (let s = 1; s < count; s++) {
-        const curIdx = (start + s) % TRAIL_CAPACITY;
         const frac = s / count;
         ctx.strokeStyle = `hsla(${hue}, 82%, 74%, ${(frac * frac * 0.56).toFixed(2)})`;
-        ctx.lineWidth = Math.max(0.95, frac * 3.1 * c.genome.bodyScale);
+        ctx.lineWidth = Math.max(0.95, frac * 3.1 * scale);
         ctx.beginPath();
-        ctx.moveTo(c.trailX[prevIdx], c.trailY[prevIdx]);
-        ctx.lineTo(c.trailX[curIdx], c.trailY[curIdx]);
+        ctx.moveTo(tBuf[tBase + 1 + (s - 1) * 2], tBuf[tBase + 2 + (s - 1) * 2]);
+        ctx.lineTo(tBuf[tBase + 1 + s * 2], tBuf[tBase + 2 + s * 2]);
         ctx.stroke();
-        prevIdx = curIdx;
       }
     }
   }
 
-  private drawVents(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {
-    const t = world.simTime;
-    const ventScale = world.config.ventIntensity;
-    for (let i = 0; i < world.vents.length; i++) {
-      const v = world.vents[i];
+  private drawVents(ctx: CanvasRenderingContext2D, frame: RenderFramePacket): void {
+    const t = frame.simTime;
+    const ventScale = frame.ventIntensity;
+    for (let i = 0; i < frame.vents.length; i++) {
+      const v = frame.vents[i];
       const pulse = 0.85 + 0.15 * Math.sin(t * 2.4 + v.id * 1.9);
 
       const auraR = v.radius * 1.35 * (0.7 + ventScale * 0.35);
@@ -388,84 +511,167 @@ export class OrganismRenderer {
     }
   }
 
-  private drawCourtshipLinks(
+  /**
+   * Render both conspecific bioluminescent courtship filaments AND cross-species
+   * symbiotic cleaning mutualism arcs (golden-seafoam braided sparkles) in one indexed pass.
+   */
+  private drawSocialLinks(
     ctx: CanvasRenderingContext2D,
-    world: PelagosWorld,
+    frame: RenderFramePacket,
     minX: number,
     maxX: number,
     minY: number,
     maxY: number
   ): void {
-    const creatures = world.creatures;
-    let hasCourting = false;
-    for (let i = 0; i < creatures.length; i++) {
-      const c = creatures[i];
-      if (c.courtshipTargetId !== null && c.courtshipGlow > 0.12) {
-        hasCourting = true;
+    const cBuf = frame.buffers.creatures;
+    const count = frame.creatureCount;
+    let hasLinks = false;
+    for (let i = 0; i < count; i++) {
+      const o = i * CREATURE_STRIDE;
+      if (
+        (cBuf[o + 12] >= 0 && cBuf[o + 13] > 0.12) ||
+        (cBuf[o + 15] >= 0 && cBuf[o + 16] === 1 && cBuf[o + 17] > 0.12)
+      ) {
+        hasLinks = true;
         break;
       }
     }
-    if (!hasCourting) return;
+    if (!hasLinks) return;
 
-    this.creatureById.clear();
-    for (let i = 0; i < creatures.length; i++) {
-      this.creatureById.set(creatures[i].id, creatures[i]);
+    this.creatureIdxById.clear();
+    for (let i = 0; i < count; i++) {
+      this.creatureIdxById.set(cBuf[i * CREATURE_STRIDE], i);
     }
 
-    const t = world.simTime;
+    const t = frame.simTime;
     ctx.save();
     ctx.lineCap = 'round';
-    for (let i = 0; i < creatures.length; i++) {
-      const c = creatures[i];
-      if (c.courtshipTargetId === null || c.courtshipGlow <= 0.12) continue;
-      const partner = this.creatureById.get(c.courtshipTargetId);
-      if (!partner) continue;
-      // Avoid double-drawing mutual locks
-      if (partner.courtshipTargetId === c.id && c.id > partner.id) continue;
-      if (
-        (c.x < minX && partner.x < minX) ||
-        (c.x > maxX && partner.x > maxX) ||
-        (c.y < minY && partner.y < minY) ||
-        (c.y > maxY && partner.y > maxY)
-      ) {
-        continue;
+
+    for (let i = 0; i < count; i++) {
+      const o = i * CREATURE_STRIDE;
+      const id = cBuf[o];
+      const cx = cBuf[o + 2];
+      const cy = cBuf[o + 3];
+      const hue = cBuf[o + 31];
+
+      // 1. Conspecific bioluminescent courtship filament
+      const courtId = cBuf[o + 12];
+      const courtGlow = cBuf[o + 13];
+      if (courtId >= 0 && courtGlow > 0.12) {
+        const pIdx = this.creatureIdxById.get(courtId);
+        if (pIdx !== undefined) {
+          const po = pIdx * CREATURE_STRIDE;
+          if (!(cBuf[po + 12] === id && id > courtId)) {
+            const px = cBuf[po + 2];
+            const py = cBuf[po + 3];
+            if (
+              !((cx < minX && px < minX) ||
+                (cx > maxX && px > maxX) ||
+                (cy < minY && py < minY) ||
+                (cy > maxY && py > maxY))
+            ) {
+              const dx = px - cx;
+              const dy = py - cy;
+              const dist = Math.hypot(dx, dy);
+              if (dist >= 1 && dist <= 260) {
+                const nx = -dy / dist;
+                const ny = dx / dist;
+                const bow = Math.sin(t * 2.8 + id * 0.7) * Math.min(20, dist * 0.18);
+                const mx = (cx + px) * 0.5 + nx * bow;
+                const my = (cy + py) * 0.5 + ny * bow;
+                const distFade = Math.max(0, 1 - dist / 260);
+                const glow = Math.min(1, Math.max(courtGlow, cBuf[po + 13])) * distFade;
+                const midHue = Math.round((hue + cBuf[po + 31]) * 0.5);
+
+                ctx.strokeStyle = `hsla(${midHue}, 86%, 78%, ${(glow * 0.34).toFixed(3)})`;
+                ctx.lineWidth = 1.2 + glow * 0.9;
+                ctx.setLineDash([4, 5]);
+                ctx.beginPath();
+                ctx.moveTo(cx, cy);
+                ctx.quadraticCurveTo(mx, my, px, py);
+                ctx.stroke();
+
+                ctx.setLineDash([]);
+                ctx.fillStyle = `hsla(${midHue}, 92%, 86%, ${(glow * 0.62).toFixed(3)})`;
+                ctx.beginPath();
+                ctx.arc(mx, my, 1.8 + glow * 1.4, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            }
+          }
+        }
       }
 
-      const dx = partner.x - c.x;
-      const dy = partner.y - c.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist < 1 || dist > 260) continue;
+      // 2. Cross-species symbiotic cleaning station (cleaner -> host seafoam-gold exchange arcs + motes)
+      const symId = cBuf[o + 15];
+      const symRole = cBuf[o + 16];
+      const symGlow = cBuf[o + 17];
+      if (symId >= 0 && symRole === 1 && symGlow > 0.12) {
+        const hIdx = this.creatureIdxById.get(symId);
+        if (hIdx !== undefined) {
+          const ho = hIdx * CREATURE_STRIDE;
+          const hx = cBuf[ho + 2];
+          const hy = cBuf[ho + 3];
+          if (
+            !((cx < minX && hx < minX) ||
+              (cx > maxX && hx > maxX) ||
+              (cy < minY && hy < minY) ||
+              (cy > maxY && hy > maxY))
+          ) {
+            const dx = hx - cx;
+            const dy = hy - cy;
+            const dist = Math.hypot(dx, dy);
+            if (dist >= 1 && dist <= 165) {
+              const nx = -dy / dist;
+              const ny = dx / dist;
+              const bow = Math.min(18, dist * 0.24) * (0.65 + 0.35 * Math.sin(t * 3.4 + id));
+              const glow = Math.min(1, symGlow) * Math.max(0.25, 1 - dist / 165);
 
-      const nx = -dy / dist;
-      const ny = dx / dist;
-      const bow = Math.sin(t * 2.8 + c.id * 0.7) * Math.min(20, dist * 0.18);
-      const mx = (c.x + partner.x) * 0.5 + nx * bow;
-      const my = (c.y + partner.y) * 0.5 + ny * bow;
-      const distFade = Math.max(0, 1 - dist / 260);
-      const glow = Math.min(1, Math.max(c.courtshipGlow, partner.courtshipGlow)) * distFade;
-      const hue = Math.round((c.genome.hue + partner.genome.hue) * 0.5);
+              // Twin braided seafoam + warm-gold mutualism filaments
+              ctx.setLineDash([]);
+              ctx.strokeStyle = `rgba(104, 232, 194, ${(glow * 0.48).toFixed(3)})`;
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.moveTo(cx, cy);
+              ctx.quadraticCurveTo((cx + hx) * 0.5 + nx * bow, (cy + hy) * 0.5 + ny * bow, hx, hy);
+              ctx.stroke();
 
-      ctx.strokeStyle = `hsla(${hue}, 86%, 78%, ${(glow * 0.34).toFixed(3)})`;
-      ctx.lineWidth = 1.2 + glow * 0.9;
-      ctx.setLineDash([4, 5]);
-      ctx.beginPath();
-      ctx.moveTo(c.x, c.y);
-      ctx.quadraticCurveTo(mx, my, partner.x, partner.y);
-      ctx.stroke();
+              ctx.strokeStyle = `rgba(235, 194, 102, ${(glow * 0.42).toFixed(3)})`;
+              ctx.lineWidth = 1.05;
+              ctx.beginPath();
+              ctx.moveTo(cx, cy);
+              ctx.quadraticCurveTo((cx + hx) * 0.5 - nx * bow, (cy + hy) * 0.5 - ny * bow, hx, hy);
+              ctx.stroke();
 
-      ctx.setLineDash([]);
-      ctx.fillStyle = `hsla(${hue}, 92%, 86%, ${(glow * 0.62).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(mx, my, 1.8 + glow * 1.4, 0, Math.PI * 2);
-      ctx.fill();
+              // Tiny luminous epibiont/healing sparkles traveling along the mutualism bridge
+              for (let s = 0; s < 3; s++) {
+                const u = (t * 1.15 + s * 0.333 + id * 0.13) % 1;
+                const inv = 1 - u;
+                const sign = s % 2 === 0 ? 1 : -1;
+                const cpx = (cx + hx) * 0.5 + nx * bow * sign;
+                const cpy = (cy + hy) * 0.5 + ny * bow * sign;
+                const sx = inv * inv * cx + 2 * inv * u * cpx + u * u * hx;
+                const sy = inv * inv * cy + 2 * inv * u * cpy + u * u * hy;
+                ctx.fillStyle =
+                  s % 2 === 0
+                    ? `rgba(148, 248, 218, ${(glow * 0.85).toFixed(3)})`
+                    : `rgba(248, 218, 138, ${(glow * 0.85).toFixed(3)})`;
+                ctx.beginPath();
+                ctx.arc(sx, sy, 1.55, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            }
+          }
+        }
+      }
     }
     ctx.restore();
   }
 
-  private drawPulses(ctx: CanvasRenderingContext2D, world: PelagosWorld): void {
+  private drawPulses(ctx: CanvasRenderingContext2D, frame: RenderFramePacket): void {
     ctx.save();
-    for (let i = 0; i < world.pulses.length; i++) {
-      const p = world.pulses[i];
+    for (let i = 0; i < frame.pulses.length; i++) {
+      const p = frame.pulses[i];
       const alpha = Math.max(0, p.alpha);
       if (p.kind === 'speciation') {
         ctx.strokeStyle = `rgba(229, 169, 76, ${(alpha * 0.9).toFixed(3)})`;
@@ -478,6 +684,18 @@ export class OrganismRenderer {
         ctx.lineWidth = 1.2;
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.radius * 0.68, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (p.kind === 'symbiosis') {
+        ctx.strokeStyle = `rgba(104, 232, 194, ${(alpha * 0.72).toFixed(3)})`;
+        ctx.lineWidth = 1.45;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(235, 194, 102, ${(alpha * 0.54).toFixed(3)})`;
+        ctx.lineWidth = 1.05;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius * 0.66, 0, Math.PI * 2);
         ctx.stroke();
       } else if (p.kind === 'mutagen') {
         ctx.strokeStyle = `rgba(186, 128, 245, ${(alpha * 0.85).toFixed(3)})`;
@@ -492,7 +710,6 @@ export class OrganismRenderer {
         ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
         ctx.stroke();
       } else if (p.kind === 'jetpulse') {
-        // Oriented elliptical medusa hydrodynamic vortex ring
         ctx.save();
         ctx.translate(p.x, p.y);
         ctx.rotate(p.angle ?? 0);
@@ -527,8 +744,8 @@ export class OrganismRenderer {
 
   private drawSpecimenReticle(
     ctx: CanvasRenderingContext2D,
-    world: PelagosWorld,
     c: Creature,
+    spName: string,
     camera: Camera
   ): void {
     const g = c.genome;
@@ -580,7 +797,6 @@ export class OrganismRenderer {
       ctx.stroke();
     }
 
-    const spName = world.taxonomy.getSpeciesName(c.speciesId);
     const fontSize = Math.max(10, 12.5 * invZ);
     ctx.font = `italic ${fontSize}px "Iowan Old Style", Georgia, serif`;
     ctx.fillStyle = 'rgba(233, 229, 218, 0.92)';
@@ -678,7 +894,7 @@ export class OrganismRenderer {
     ctx.restore();
   }
 
-  private drawScaleBar(ctx: CanvasRenderingContext2D, camera: Camera, world: PelagosWorld): void {
+  private drawScaleBar(ctx: CanvasRenderingContext2D, camera: Camera, frame: RenderFramePacket): void {
     const pxPerWorld = camera.getScale() * this.dpr;
     const candidates = [50, 100, 250, 500];
     let chosenUm = 250;
@@ -694,17 +910,14 @@ export class OrganismRenderer {
     }
 
     const padX = 20 * this.dpr;
-    // Lift scale bar above wrapped dock on narrower tablet viewports to prevent overlap
     const bottomInset = camera.viewWidth < 1140 ? 114 : 24;
     const padY = this.canvas.height - bottomInset * this.dpr;
     let solarTag = '';
-    if (world.config.sunlight <= 0.02) {
+    if (frame.sunlight <= 0.02) {
       solarTag = '   Abyssal';
-    } else if (world.config.diurnalCycle) {
-      const dLight = world.getDiurnalLight();
-      const pct = Math.round(dLight * 100);
-      const phaseWord = world.getDiurnalPhaseLabel();
-      solarTag = `   ${phaseWord} ${pct}%`;
+    } else if (frame.diurnalCycle) {
+      const pct = Math.round(frame.diurnalLight * 100);
+      solarTag = `   ${frame.diurnalPhaseLabel} ${pct}%`;
     }
     const label = `${chosenUm} μm   ${camera.getMagnification()}×${solarTag}`;
 
