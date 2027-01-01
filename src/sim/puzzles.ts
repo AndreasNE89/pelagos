@@ -25,6 +25,8 @@ export interface PuzzleWorldRef {
   readonly tick: number;
   readonly maxGeneration: number;
   readonly totalReefEchoes: number;
+  readonly totalReefAccreted: number;
+  readonly totalReefEroded: number;
   getLivingSpeciesCount(): number;
 }
 
@@ -231,6 +233,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 0.85,
       eastSunlightMultiplier: 1.15,
       currentProfile: 'none',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -316,6 +319,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 0.06,
       eastSunlightMultiplier: 1.35,
       currentProfile: 'none',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -407,6 +411,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 0,
       eastSunlightMultiplier: 0,
       currentProfile: 'none',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -500,6 +505,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 1.15,
       eastSunlightMultiplier: 0.9,
       currentProfile: 'none',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -604,6 +610,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 0.8,
       eastSunlightMultiplier: 0.85,
       currentProfile: 'none',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -703,6 +710,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 1.0,
       eastSunlightMultiplier: 1.0,
       currentProfile: 'gentle-gyre',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -812,6 +820,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 1.0,
       eastSunlightMultiplier: 1.0,
       currentProfile: 'gentle-gyre',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -897,6 +906,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       westSunlightMultiplier: 1.15,
       eastSunlightMultiplier: 0.65,
       currentProfile: 'upwelling',
+      dynamicReefs: false,
     },
     zones: [
       {
@@ -954,6 +964,221 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
         ],
         allComplete: sppOk && genOk && popOk,
         earlyFailReason: pop === 0 ? 'Ecosystem went extinct.' : undefined,
+      };
+    },
+  },
+
+  // TRIAL 9: Living Biogeomorphology — Coral Accretion
+  {
+    id: 'calcifying-reef',
+    title: 'Calcifying Reef',
+    subtitle: 'Reef building is locked — channel mineral-rich western plumes onto the sunlit central outcrops so biofilms calcify into new coral reef.',
+    hint: 'Aim 1–2 rightward Jets (6) from the glowing western reservoir across the three central pillars, and drop Feed (3) or Vents (5) beside the outcrops to spark coral accretion.',
+    seed: 700909,
+    recommendedMode: 'darkfield',
+    allowedTools: ['observe', 'jet', 'feed', 'vent'],
+    toolLimits: { jet: 2, feed: 3, vent: 2 },
+    allowSonar: false,
+    allowFastJump: false,
+    timeLimitTicks: 1080,
+    parTicks: 540,
+    parActions: 4,
+    config: {
+      sunlight: 1.1,
+      diurnalCycle: false,
+      viscosity: 0.0022,
+      vorticity: 1.35,
+      mutationRate: 0.08,
+      ventIntensity: 1.55,
+      ambientTemp: 0.26,
+      nutrientRegen: 0.0,
+      carryingCapacity: 48,
+      westSunlightMultiplier: 0.65,
+      eastSunlightMultiplier: 1.25,
+      currentProfile: 'none',
+      dynamicReefs: true,
+      reefGrowthRate: 6.0,
+    },
+    zones: [
+      {
+        id: 'coral-outcrops',
+        label: 'Central Coral Outcrops (+10 cells)',
+        kind: 'nutrient',
+        x: 840,
+        y: 450,
+        radius: 255,
+      },
+    ],
+    setup: (w) => {
+      // Three sunlit volcanic coral seed pillars in the barren central strait
+      w.drawRockDisk(840, 275, 28);
+      w.drawRockDisk(840, 450, 30);
+      w.drawRockDisk(840, 625, 28);
+
+      // Rich calm western nutrient reservoir separated from the barren central & eastern basin
+      w.setRegionNutrients(0, 440, 1.85);
+      w.setRegionNutrients(440, WORLD_WIDTH, 0.02);
+      w.seedNutrientBloom(280, 450, 2.2, 210);
+      w.spawnArchetype('pteropod', 280, 450, 15, 130);
+    },
+    evaluate: (world, _rt, puzzle, _advanceTimers) => {
+      const z = puzzle.zones[0];
+      const accreted = world.totalReefAccreted;
+      const accreteGoal = 10;
+      const alive = world.creatures.length;
+      const aliveGoal = 10;
+      const accreteOk = accreted >= accreteGoal;
+      const aliveOk = alive >= aliveGoal;
+      const prog = clamp(accreted / accreteGoal, 0, 1);
+
+      return {
+        objectives: [
+          {
+            id: 'accrete-coral',
+            label: `Accrete ≥ ${accreteGoal} new living coral reef cells around the outcrops`,
+            progress: prog,
+            progressLabel: `${accreted} / ${accreteGoal} cells`,
+            satisfied: accreteOk,
+          },
+          {
+            id: 'sustain-reef-life',
+            label: `Sustain ≥ ${aliveGoal} living organisms`,
+            progress: clamp(alive / aliveGoal, 0, 1),
+            progressLabel: `${alive} alive`,
+            satisfied: aliveOk,
+          },
+        ],
+        zones: [
+          {
+            ...z,
+            readout: `+${accreted}/${accreteGoal} reef`,
+            progress: prog,
+          },
+        ],
+        allComplete: accreteOk && aliveOk,
+        earlyFailReason: alive < aliveGoal ? 'Too few organisms survived to sustain the living reef.' : undefined,
+      };
+    },
+  },
+
+  // TRIAL 10: Pelagic Capstone — Hydrothermal, Bioacoustic & Trophic Mastery
+  {
+    id: 'pelagic-capstone',
+    title: 'Pelagic Capstone',
+    subtitle: 'Combine every discipline: warm the abyssal trench, bounce 6 basalt reef sonar echoes, and sustain a balanced 3-species food web.',
+    hint: 'Place 1–2 Vents (5) below the southern trench to pass 18°C, build basalt reflector walls (4) and press E for 6 sonar echoes, and use Feed (3) or Mutagen (7) to sustain ≥ 3 species (8+ phototrophs, 3+ predators).',
+    seed: 701010,
+    recommendedMode: 'darkfield',
+    allowedTools: ['observe', 'vent', 'rock', 'jet', 'feed', 'mutagen'],
+    toolLimits: { vent: 2, rock: -1, jet: 2, feed: 3, mutagen: 2 },
+    allowSonar: true,
+    allowFastJump: true,
+    timeLimitTicks: 1350,
+    parTicks: 660,
+    parActions: 6,
+    config: {
+      sunlight: 0.95,
+      diurnalCycle: false,
+      viscosity: 0.0023,
+      vorticity: 1.45,
+      mutationRate: 0.14,
+      ventIntensity: 1.45,
+      ambientTemp: 0.12,
+      nutrientRegen: 0.85,
+      carryingCapacity: 155,
+      westSunlightMultiplier: 1.05,
+      eastSunlightMultiplier: 0.95,
+      currentProfile: 'gentle-gyre',
+      dynamicReefs: false,
+    },
+    zones: [
+      {
+        id: 'capstone-trench',
+        label: 'Abyssal Trench ≥ 18°C',
+        kind: 'thermal',
+        x: 800,
+        y: 590,
+        radius: 205,
+      },
+    ],
+    setup: (w) => {
+      w.seedNutrientBloom(460, 330, 1.4, 210);
+      w.seedNutrientBloom(1140, 330, 1.4, 210);
+      w.spawnArchetype('grazer', 460, 330, 15, 150);
+      w.spawnArchetype('pteropod', 1140, 330, 11, 150);
+      w.spawnArchetype('predator', 800, 310, 6, 175);
+    },
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const z = puzzle.zones[0];
+      const meanT = measureZoneMeanField(world.fluid, world.fluid.temp, z.x, z.y, z.radius);
+      const curC = Math.round(4 + meanT * 44);
+      const targetTemp = 0.32; // ~18 C
+      const warmNow = meanT >= targetTemp;
+      const holdGoal = 45;
+      const held = advanceSustain(rt, 'capstone-warm', warmNow, holdGoal, advanceTimers);
+      const warmOk = held >= holdGoal;
+      const tempFrac = clamp((meanT - 0.12) / (targetTemp - 0.12), 0, 1);
+      const warmProg = warmNow ? 0.65 + (held / holdGoal) * 0.35 : tempFrac * 0.65;
+
+      const echoes = world.totalReefEchoes;
+      const echoGoal = 6;
+      const echoOk = echoes >= echoGoal;
+
+      const spp = world.getLivingSpeciesCount();
+      let phototrophs = 0;
+      let predators = 0;
+      for (let i = 0; i < world.creatures.length; i++) {
+        const t = world.creatures[i].genome.trophic;
+        if (t < 0.35) phototrophs++;
+        else if (t >= 0.67) predators++;
+      }
+      const sppGoal = 3;
+      const photoGoal = 8;
+      const predGoal = 3;
+      const webOk = spp >= sppGoal && phototrophs >= photoGoal && predators >= predGoal;
+      const webProg =
+        (clamp(spp / sppGoal, 0, 1) +
+          clamp(phototrophs / photoGoal, 0, 1) +
+          clamp(predators / predGoal, 0, 1)) /
+        3;
+
+      return {
+        objectives: [
+          {
+            id: 'capstone-heat',
+            label: 'Warm Abyssal Trench average to ≥ 18°C (hold 1.5s)',
+            progress: warmOk ? 1 : warmProg,
+            progressLabel: warmOk
+              ? `${curC}°C locked`
+              : warmNow
+                ? `${curC}°C · ${(held / 30).toFixed(1)}s`
+                : `${curC}°C / 18°C`,
+            satisfied: warmOk,
+          },
+          {
+            id: 'capstone-echoes',
+            label: `Register ≥ ${echoGoal} physical basalt reef sonar echoes (press E)`,
+            progress: clamp(echoes / echoGoal, 0, 1),
+            progressLabel: `${echoes} / ${echoGoal}`,
+            satisfied: echoOk,
+          },
+          {
+            id: 'capstone-web',
+            label: `Sustain ≥ ${sppGoal} species (${photoGoal}+ phototrophs, ${predGoal}+ predators)`,
+            progress: webProg,
+            progressLabel: `${spp} spp · ${phototrophs}P/${predators}H`,
+            satisfied: webOk,
+          },
+        ],
+        zones: [
+          {
+            ...z,
+            readout: `${curC}°C · ${echoes}/${echoGoal} echoes`,
+            progress: warmOk ? 1 : warmProg,
+          },
+        ],
+        allComplete: warmOk && echoOk && webOk,
+        earlyFailReason: world.creatures.length === 0 ? 'Ecosystem went extinct.' : undefined,
       };
     },
   },

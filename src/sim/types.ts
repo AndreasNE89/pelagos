@@ -200,7 +200,7 @@ export interface VisualPulse {
   maxRadius: number;
   hue: number;
   alpha: number;
-  kind: 'birth' | 'bite' | 'mutagen' | 'speciation' | 'death' | 'jetpulse' | 'courtship' | 'symbiosis';
+  kind: 'birth' | 'bite' | 'mutagen' | 'speciation' | 'death' | 'jetpulse' | 'courtship' | 'symbiosis' | 'calcify';
   /** Optional orientation angle (radians) for directional pulses such as medusa vortex rings. */
   angle?: number;
 }
@@ -238,7 +238,8 @@ export type EcologyEventKind =
   | 'extinction-wave'
   | 'dominance'
   | 'swarm'
-  | 'symbiosis';
+  | 'symbiosis'
+  | 'geomorph';
 
 export interface EcologicalBulletin {
   kind: EcologyEventKind;
@@ -264,6 +265,7 @@ export interface TelemetryPoint {
   meanBrainSize: number;
   meanTempPref: number;
   meanNutrients: number;
+  reefCoveragePct: number;
 }
 
 export interface WorldRecordEntry {
@@ -288,6 +290,8 @@ export interface WorldConfig {
   westSunlightMultiplier: number;
   eastSunlightMultiplier: number;
   currentProfile: CurrentProfile;
+  dynamicReefs: boolean;
+  reefGrowthRate: number;
 }
 
 export type AcousticKind = 'click' | 'chirp' | 'song' | 'alarm' | 'echo';
@@ -447,6 +451,7 @@ export interface ScenarioWorldBuilder {
     count: number,
     spread: number
   ): void;
+  spawnArmoredGrazers?(x: number, y: number, count: number, spread: number): void;
 }
 
 export interface WorldSnapshotV1 {

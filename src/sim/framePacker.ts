@@ -107,6 +107,11 @@ export interface ObservatoryPacket {
   epochs: EpochSummary[];
   challenges: ChallengeStatus[];
   acoustics: AcousticTelemetry;
+  reefStats: {
+    coveragePct: number;
+    accretedTotal: number;
+    erodedTotal: number;
+  };
 }
 
 export interface RenderFramePacket {
@@ -258,6 +263,11 @@ export function packObservatoryPacket(world: PelagosWorld): ObservatoryPacket {
     epochs: world.getEpochSummaries(),
     challenges: world.getChallenges(),
     acoustics: world.getAcousticTelemetry(),
+    reefStats: {
+      coveragePct: world.fluid.computeReefCoveragePct(),
+      accretedTotal: world.totalReefAccreted,
+      erodedTotal: world.totalReefEroded,
+    },
   };
 }
 

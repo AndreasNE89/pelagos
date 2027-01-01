@@ -26,6 +26,8 @@ export interface ObservatoryCallbacks {
   onExportWorld: () => void;
   onImportWorldFile: (file: File) => void;
   onCapturePlate: () => void;
+  onExportCladogramSvg: () => void;
+  onExportTelemetryCsv: () => void;
   onSelectScenario: (scenarioId: string) => void;
   onSpawnSpecimen: (specimen: SavedSpecimen) => void;
   onDeleteSpecimen: (id: string) => void;
@@ -268,7 +270,10 @@ export class ObservatoryDrawer {
             <button class="mini-btn" data-cfilter="living">Living</button>
             <button class="mini-btn" data-cfilter="fossils">Fossils (0)</button>
           </div>
-          <button class="mini-btn hidden" data-act="toggle-eph"></button>
+          <div class="cladogram-toolbar-right">
+            <button class="mini-btn hidden" data-act="toggle-eph"></button>
+            <button class="mini-btn" data-act="export-cladogram-svg" title="Download standalone SVG phylogenetic monograph">Export SVG</button>
+          </div>
         </div>
         <div class="cladogram-wrap" data-cl="wrap">
           <div class="empty-jar hidden" data-cl="empty"></div>
@@ -291,6 +296,10 @@ export class ObservatoryDrawer {
       this.bodyEl.querySelector('[data-act="toggle-eph"]')?.addEventListener('click', () => {
         this.showExtinctEphemeral = !this.showExtinctEphemeral;
         if (this.lastObsRef) this.renderCladogram(this.lastObsRef);
+      });
+
+      this.bodyEl.querySelector('[data-act="export-cladogram-svg"]')?.addEventListener('click', () => {
+        this.callbacks.onExportCladogramSvg();
       });
 
       this.bodyEl.querySelector<HTMLElement>('[data-cl="wrap"]')?.addEventListener('click', (e) => {
@@ -697,6 +706,18 @@ export class ObservatoryDrawer {
           </div>
         </div>
 
+        <div class="geomorph-block">
+          <div class="section-head">
+            <span>Biogeomorphology</span>
+            <button class="mini-btn" data-act="export-telemetry-csv" title="Download telemetry time-series CSV">Export CSV</button>
+          </div>
+          <div class="perf-strip">
+            <div><span class="muted">Reef cover</span> <strong class="num" data-tel="reef-cover">0.0%</strong></div>
+            <div><span class="muted">Accreted</span> <strong class="num" data-tel="reef-accreted">+0</strong></div>
+            <div><span class="muted">Eroded</span> <strong class="num" data-tel="reef-eroded">-0</strong></div>
+          </div>
+        </div>
+
         <div class="chart-block">
           <div class="chart-head stacked">
             <span class="chart-title">Trophic population dynamics</span>
@@ -769,6 +790,10 @@ export class ObservatoryDrawer {
         this.callbacks.onSonarPing();
       });
 
+      this.bodyEl.querySelector('[data-act="export-telemetry-csv"]')?.addEventListener('click', () => {
+        this.callbacks.onExportTelemetryCsv();
+      });
+
       const fwContainer = this.bodyEl.querySelector<HTMLElement>('[data-tel="foodweb"]')!;
       fwContainer.addEventListener('click', (e) => {
         const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-species-id]');
@@ -801,6 +826,10 @@ export class ObservatoryDrawer {
     setTxt('ac-calls', `${obs.acoustics.callsPerMin}`);
     setTxt('ac-echoes', `${obs.acoustics.echoesPerMin}`);
     setTxt('ac-waves', `${obs.acoustics.activeWaves}`);
+    const reef = obs.reefStats ?? { coveragePct: 0, accretedTotal: 0, erodedTotal: 0 };
+    setTxt('reef-cover', `${reef.coveragePct.toFixed(1)}%`);
+    setTxt('reef-accreted', `+${reef.accretedTotal}`);
+    setTxt('reef-eroded', `-${reef.erodedTotal}`);
 
     this.updatePerfStripOnly(perf);
     this.updateTimeMachineUI(obs);
@@ -1193,6 +1222,13 @@ export class ObservatoryDrawer {
             <span class="optical-switch-track"></span>
           </span>
         </label>
+        <label class="toggle-row${locked ? ' disabled' : ''}" for="toggle-dynamic-reefs">
+          <span>Living reef accretion and bio-erosion</span>
+          <span class="optical-switch">
+            <input id="toggle-dynamic-reefs" name="dynamicReefs" type="checkbox" data-toggle="dynamicReefs" ${cfg.dynamicReefs ? 'checked' : ''}${lockedAttr} />
+            <span class="optical-switch-track"></span>
+          </span>
+        </label>
       </div>
 
       <div class="lab-section">
@@ -1251,6 +1287,11 @@ export class ObservatoryDrawer {
     this.bodyEl.querySelector<HTMLInputElement>('[data-toggle="diurnalCycle"]')?.addEventListener('change', (e) => {
       if (this.inTrialMode) return;
       this.callbacks.onConfigPatch({ diurnalCycle: (e.target as HTMLInputElement).checked });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-toggle="dynamicReefs"]')?.addEventListener('change', (e) => {
+      if (this.inTrialMode) return;
+      this.callbacks.onConfigPatch({ dynamicReefs: (e.target as HTMLInputElement).checked });
     });
 
     this.bodyEl.querySelector('[data-act="export-tank"]')?.addEventListener('click', () => {

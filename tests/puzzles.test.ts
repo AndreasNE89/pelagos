@@ -120,18 +120,19 @@ describe('Pelagos Field Trials Puzzle Campaign', () => {
     expect(world.puzzlePacket?.toolCharges.jet).toBe(2);
   });
 
-  it('guarantees none of the 8 trials auto-win without player intervention across full timeLimitTicks', () => {
+  it('guarantees none of the 10 trials auto-win without player intervention across full timeLimitTicks', () => {
+    expect(PUZZLES.length).toBe(10);
     for (const puzzle of PUZZLES) {
       const world = new PelagosWorld();
       world.loadPuzzle(puzzle);
-      // Step passively across the entire timeLimitTicks (including Trial 8 to 2400 ticks)
+      // Step passively across the entire timeLimitTicks (all 10 trials including Trial 8 to 2400 ticks)
       stepUntilDone(world, puzzle.timeLimitTicks);
       expect(
         world.puzzleRuntime?.status,
         `Trial "${puzzle.id}" should fail (never auto-win) without player input across ${puzzle.timeLimitTicks} ticks`
       ).toBe('failed');
     }
-  }, 60000);
+  }, 90000);
 
   it('Trial 1 (Current Shepherd) is cleanly solvable with 1-2 directional jets', () => {
     const world = new PelagosWorld();
@@ -272,6 +273,56 @@ describe('Pelagos Field Trials Puzzle Campaign', () => {
 
     expect(world.puzzlePacket?.status).toBe('won');
   }, 20000);
+
+  it('Trial 9 (Calcifying Reef) is cleanly solvable by channeling western plumes and feeding the central outcrops', () => {
+    const world = new PelagosWorld();
+    world.loadPuzzle(getPuzzleById('calcifying-reef'));
+
+    // Reef tool is locked in Trial 9
+    expect(world.canUseTool('rock').ok).toBe(false);
+
+    // Channel western mineral reservoir onto the sunlit central outcrops + feed beside outcrops
+    executeWorldCommand(world, { type: 'jetAdd', x: 430, y: 450, angle: 0, strength: 1.7, radius: 68 }, noopHooks);
+    executeWorldCommand(world, { type: 'jetAdd', x: 640, y: 450, angle: 0, strength: 1.5, radius: 64 }, noopHooks);
+    executeWorldCommand(
+      world,
+      { type: 'feed', x: 840, y: 450, amount: 1.5, radius: 130, detritusCount: 6, spread: 60, energy: 12, consumeCharge: true },
+      noopHooks
+    );
+    executeWorldCommand(world, { type: 'feedStrokeEnd' }, noopHooks);
+    stepUntilDone(world, 720);
+
+    expect(world.puzzlePacket?.status).toBe('won');
+    expect(world.totalReefAccreted).toBeGreaterThanOrEqual(10);
+    expect(world.puzzlePacket?.starsEarned).toBeGreaterThanOrEqual(2);
+  });
+
+  it('Trial 10 (Pelagic Capstone) is cleanly solvable via hydrothermal vents, basalt reflectors, and active sonar', () => {
+    const world = new PelagosWorld();
+    world.loadPuzzle(getPuzzleById('pelagic-capstone'));
+
+    // Place 2 hydrothermal vents beneath the southern abyssal trench (center 800, 590, r=205)
+    executeWorldCommand(world, { type: 'ventToggle', x: 740, y: 690 }, noopHooks);
+    executeWorldCommand(world, { type: 'ventToggle', x: 860, y: 690 }, noopHooks);
+
+    // Build two basalt reflector walls flanking the basin
+    executeWorldCommand(world, { type: 'puzzleStrokeStart', tool: 'rock' }, noopHooks);
+    executeWorldCommand(world, { type: 'rockLine', x0: 620, y0: 270, x1: 620, y1: 560, radius: 28, solid: true }, noopHooks);
+    executeWorldCommand(world, { type: 'puzzleStrokeStart', tool: 'rock' }, noopHooks);
+    executeWorldCommand(world, { type: 'rockLine', x0: 980, y0: 270, x1: 980, y1: 560, radius: 28, solid: true }, noopHooks);
+
+    // Emit active sonar pings to bounce >= 6 basalt reef echoes while trench warms
+    executeWorldCommand(world, { type: 'sonarPing', x: 800, y: 420 }, noopHooks);
+    stepUntilDone(world, 50);
+    if (world.puzzleRuntime?.status === 'playing' && world.totalReefEchoes < 6) {
+      executeWorldCommand(world, { type: 'sonarPing', x: 800, y: 420 }, noopHooks);
+    }
+    stepUntilDone(world, 700);
+
+    expect(world.puzzlePacket?.status).toBe('won');
+    expect(world.totalReefEchoes).toBeGreaterThanOrEqual(6);
+    expect(world.puzzlePacket?.starsEarned).toBeGreaterThanOrEqual(2);
+  });
 
   it('paused Reef wiggle on Trial 4 does not advance sustainTicks or win at tick 0, and paused refreshes do not decay sustain', () => {
     const world = new PelagosWorld();

@@ -397,6 +397,57 @@ export const SCENARIOS: readonly ScenarioDefinition[] = [
       w.spawnArchetype('predator', 800, 520, 8, 260);
     },
   },
+  {
+    id: 'living-atoll',
+    name: 'Living Atoll',
+    summary:
+      'Sunlit shallow caldera with four volcanic coral seed pillars where photosynthetic biofilms calcify into expanding reefs while armored benthic grazers sculpt living channels.',
+    seed: 20270518,
+    config: {
+      sunlight: 1.15,
+      diurnalCycle: true,
+      diurnalPeriod: 2400,
+      viscosity: 0.0024,
+      vorticity: 1.45,
+      mutationRate: 0.25,
+      ventIntensity: 1.15,
+      ambientTemp: 0.28,
+      nutrientRegen: 1.25,
+      carryingCapacity: 180,
+      westSunlightMultiplier: 1.1,
+      eastSunlightMultiplier: 1.1,
+      currentProfile: 'upwelling',
+      dynamicReefs: true,
+      reefGrowthRate: 1.75,
+    },
+    setup: (w) => {
+      // Four volcanic coral seed pillars framing a sunlit shallow caldera
+      w.drawRockDisk(520, 310, 30);
+      w.drawRockDisk(1080, 310, 30);
+      w.drawRockDisk(540, 590, 30);
+      w.drawRockDisk(1060, 590, 30);
+
+      // Gentle caldera gyre circulation & central upwelling mineral vent
+      w.addVent(800, WORLD_HEIGHT - 110, 1.15, 56);
+      w.addJet(360, 450, -Math.PI * 0.42, 0.72, 58);
+      w.addJet(1240, 450, Math.PI * 0.58, 0.72, 58);
+
+      // Rich starter blooms bathing all four coral outcrops
+      w.seedNutrientBloom(520, 310, 1.45, 190);
+      w.seedNutrientBloom(1080, 310, 1.45, 190);
+      w.seedNutrientBloom(540, 590, 1.45, 190);
+      w.seedNutrientBloom(1060, 590, 1.45, 190);
+      w.seedNutrientBloom(800, 450, 1.35, 210);
+
+      // Phototroph grazers, armored benthic bio-eroders, gliding pteropods, and balanced hunters
+      w.spawnArchetype('grazer', 800, 340, 20, 220);
+      w.spawnArmoredGrazers?.(530, 450, 10, 165);
+      w.spawnArmoredGrazers?.(1070, 450, 10, 165);
+      w.spawnArchetype('pteropod', 800, 520, 18, 250);
+      w.spawnArchetype('medusa', 800, 440, 8, 220);
+      w.spawnArchetype('predator', 800, 250, 5, 260);
+    },
+  },
 ];
 
 export function getScenarioById(id: string): ScenarioDefinition {

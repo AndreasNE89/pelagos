@@ -754,7 +754,15 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cladogram-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .cladogram-wrap {
@@ -1661,14 +1669,16 @@ input[type='range']:disabled {
   font-weight: 500;
 }
 
-/* Bioacoustics & Active Food-Web / Mutualism list */
-.acoustic-block {
+/* Bioacoustics, Biogeomorphology & Active Food-Web / Mutualism list */
+.acoustic-block,
+.geomorph-block {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.acoustic-block .section-head {
+.acoustic-block .section-head,
+.geomorph-block .section-head {
   align-items: center;
 }
 
@@ -2218,6 +2228,10 @@ input[type='range']:disabled {
   overflow: hidden;
 }
 
+.trial-atlas-card .gl-header {
+  flex-shrink: 0;
+}
+
 .atlas-header-actions {
   display: flex;
   align-items: center;
@@ -2225,19 +2239,23 @@ input[type='range']:disabled {
 }
 
 .atlas-grid {
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  padding: 14px 16px 16px;
+  gap: 9px;
+  padding: 12px 16px 16px;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(233, 229, 218, 0.22) transparent;
 }
 
 .atlas-card {
   text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 11px 12px;
+  gap: 5px;
+  padding: 10px 12px;
   background: rgba(5, 13, 20, 0.62);
   border: 1px solid var(--hairline);
   border-radius: 10px;
@@ -2316,11 +2334,13 @@ input[type='range']:disabled {
 
 .atlas-tools {
   color: var(--seafoam);
+  min-width: 0;
 }
 
 .atlas-best {
   color: var(--salt-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 @media (max-width: 1020px) {

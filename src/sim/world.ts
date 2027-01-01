@@ -88,6 +88,8 @@ export function createDefaultConfig(): WorldConfig {
     westSunlightMultiplier: 1.0,
     eastSunlightMultiplier: 1.0,
     currentProfile: 'gentle-gyre',
+    dynamicReefs: true,
+    reefGrowthRate: 1.0,
   };
 }
 
@@ -196,6 +198,14 @@ export class PelagosWorld {
     this.ecology = new EcologyDetector();
     this.config = createDefaultConfig();
     this.rng = new PRNG(seed);
+  }
+
+  get totalReefAccreted(): number {
+    return this.fluid.accretedCells;
+  }
+
+  get totalReefEroded(): number {
+    return this.fluid.erodedCells;
   }
 
   /** Effective daylight factor in [0.24, 1.0] when diurnal cycle is active. */
@@ -314,9 +324,49 @@ export class PelagosWorld {
           }
         }
       },
+      spawnArmoredGrazers: (x, y, count, spread) => {
+        let cladeId: number | null = null;
+        let founderGenome = createArchetypeGenome('grazer', this.rng);
+        founderGenome.spineArmor = this.rng.range(0.5, 0.72);
+        founderGenome.trophic = this.rng.range(0.16, 0.34);
+        founderGenome.hue = 44; // warm ochre-amber calcivore carapace
+        founderGenome.bodyScale = 1.08;
+        for (let i = 0; i < count; i++) {
+          let sx = x;
+          let sy = y;
+          for (let attempt = 0; attempt < 24; attempt++) {
+            const ang = this.rng.range(0, Math.PI * 2);
+            const r = Math.sqrt(this.rng.next()) * spread;
+            const cx = clamp(x + Math.cos(ang) * r, 36, WORLD_WIDTH - 36);
+            const cy = clamp(y + Math.sin(ang) * r, 36, WORLD_HEIGHT - 36);
+            if (!this.fluid.isSolidWorld(cx, cy)) {
+              sx = cx;
+              sy = cy;
+              break;
+            }
+          }
+          if (this.fluid.isSolidWorld(sx, sy)) continue;
+          if (cladeId === null) {
+            const clade = this.taxonomy.registerFounder(founderGenome, 0, 1, null);
+            cladeId = clade.id;
+            const c = this.createCreatureObject(founderGenome, sx, sy, cladeId, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.58, 0.85);
+            this.creatures.push(c);
+          } else {
+            const variant = mutateGenome(founderGenome, 0.06, this.rng);
+            variant.spineArmor = clamp(variant.spineArmor, 0.44, 0.78);
+            variant.trophic = clamp(variant.trophic, 0.12, 0.42);
+            this.taxonomy.recordBirthInExisting(cladeId);
+            const c = this.createCreatureObject(variant, sx, sy, cladeId, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.58, 0.85);
+            this.creatures.push(c);
+          }
+        }
+      },
     };
 
     scenario.setup(builder);
+    this.fluid.computeReefCoveragePct();
 
     // Pre-warm fluid, vents, jets & shoreline biofilm slightly so frame 1 already looks alive
     for (let w = 0; w < 18; w++) {
@@ -506,6 +556,7 @@ export class PelagosWorld {
     };
 
     puzzle.setup(helper);
+    this.fluid.computeReefCoveragePct();
 
     // Pre-warm fluid vents/jets lightly so frame 0 renders crisp flows while keeping tick === 0
     for (let w = 0; w < 10; w++) {
@@ -947,6 +998,7 @@ export class PelagosWorld {
         this.fluid.solid[i] = d >= 0.5 ? 1 : 0;
       }
     }
+    this.fluid.computeReefCoveragePct();
 
     this.vents = (snap.vents ?? []).map((v) => ({
       ...v,
@@ -1197,6 +1249,22 @@ export class PelagosWorld {
 
     // 2c. Propagate bioacoustic wavefronts & compute basalt reef sonar echoes
     this.stepAcoustics(dt);
+
+    // 2d. Living biogeomorphology: sunlit calcareous coral accretion (every 10 ticks, zero-GC)
+    if (this.config.dynamicReefs && this.tick % 10 === 0) {
+      const sunW = this.config.sunlight * this.config.westSunlightMultiplier * dLight;
+      const sunE = this.config.sunlight * this.config.eastSunlightMultiplier * dLight;
+      const geo = this.fluid.stepBiogeomorphology(dt * 10, this.config.reefGrowthRate, sunW, sunE);
+      if (geo.accreted > 0) {
+        this.pushPulse(geo.lastAccreteX, geo.lastAccreteY, 34, 42, 'calcify');
+        for (let ci = 0; ci < this.creatures.length; ci++) {
+          const cr = this.creatures[ci];
+          if (this.fluid.isSolidWorld(cr.x, cr.y)) {
+            this.nudgeCreatureOutOfSolid(cr);
+          }
+        }
+      }
+    }
 
     // 3. Rebuild spatial hash grid for fast perception, predation, and mating
     this.rebuildSpatialGrid();
@@ -2167,7 +2235,10 @@ export class PelagosWorld {
       c.angle = wrapAngle(-c.angle);
     }
 
-    if (this.fluid.isSolidWorld(nextX, nextY)) {
+    const hitRock = this.fluid.isSolidWorld(nextX, nextY);
+    const rockProbeX = nextX;
+    const rockProbeY = nextY;
+    if (hitRock) {
       // Try sliding along X or Y independently before bouncing
       if (!this.fluid.isSolidWorld(nextX, prevY)) {
         nextY = prevY;
@@ -2187,6 +2258,29 @@ export class PelagosWorld {
     c.x = nextX;
     c.y = nextY;
     c.distanceTraveled += Math.hypot(c.x - prevX, c.y - prevY);
+
+    // Living biogeomorphology: armored benthic grazers & filter feeders bio-erode reef margins
+    if (
+      this.config.dynamicReefs &&
+      g.spineArmor >= 0.32 &&
+      g.trophic <= 0.56 &&
+      (hitRock || repMag > 0.004)
+    ) {
+      const erodeStrength = (0.4 + g.spineArmor * 0.75) * dt;
+      const erode = this.fluid.bioErodeAt(
+        hitRock ? rockProbeX : c.x,
+        hitRock ? rockProbeY : c.y,
+        erodeStrength,
+        this.config.reefGrowthRate
+      );
+      if (erode.nutrientReleased > 0) {
+        c.energy = Math.min(c.maxEnergy, c.energy + erode.nutrientReleased * 24);
+        c.foodConsumed += erode.nutrientReleased * 0.35;
+        if (erode.eroded) {
+          this.pushPulse(c.x, c.y, 28, 174, 'calcify');
+        }
+      }
+    }
 
     // Record zero-allocation circular trail ring buffer every 3 ticks
     if (this.tick % 3 === 0) {
@@ -2586,6 +2680,25 @@ export class PelagosWorld {
     return creature;
   }
 
+  /** Gently shift a creature overlapping newly accreted coral crust to the nearest open neighbor cell. */
+  private nudgeCreatureOutOfSolid(c: Creature): void {
+    const stepX = this.fluid.cellW;
+    const stepY = this.fluid.cellH;
+    for (let ring = 1; ring <= 4; ring++) {
+      for (let d = 0; d < 8; d++) {
+        const ang = (d * Math.PI) / 4;
+        const nx = clamp(c.x + Math.cos(ang) * stepX * ring, 26, WORLD_WIDTH - 26);
+        const ny = clamp(c.y + Math.sin(ang) * stepY * ring, 26, WORLD_HEIGHT - 26);
+        if (!this.fluid.isSolidWorld(nx, ny)) {
+          c.x = nx;
+          c.y = ny;
+          this.updateSegments(c);
+          return;
+        }
+      }
+    }
+  }
+
   private pushPulse(
     x: number,
     y: number,
@@ -2658,6 +2771,7 @@ export class PelagosWorld {
       meanBrainSize: n > 0 ? sumBrain / n : 0,
       meanTempPref: n > 0 ? sumTemp / n : 0,
       meanNutrients: this.fluid.meanNutrients,
+      reefCoveragePct: this.fluid.computeReefCoveragePct(),
     });
 
     if (this.telemetry.length > 240) {
@@ -2694,7 +2808,9 @@ export class PelagosWorld {
       this.maxGeneration,
       this.telemetry,
       this.taxonomy,
-      this.creatures
+      this.creatures,
+      this.activePuzzle ? 0 : this.totalReefAccreted,
+      this.activePuzzle ? 0 : this.totalReefEroded
     );
     if (bulletin) {
       this.latestBulletin = bulletin;

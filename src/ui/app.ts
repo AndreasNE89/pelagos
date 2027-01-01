@@ -35,6 +35,11 @@ import {
   loadTrialProgress,
   recordTrialVictory,
 } from './puzzleStorage';
+import {
+  buildCladogramMonographSvg,
+  buildTelemetryCsv,
+  downloadTextArtifact,
+} from './exporters';
 
 /**
  * Top-level Pelagos interactive microscopy studio controller.
@@ -268,6 +273,8 @@ export class PelagosApp {
       onExportWorld: () => void this.exportBiosphereFile(),
       onImportWorldFile: (file) => void this.importBiosphereFile(file),
       onCapturePlate: () => this.handleCapturePlate(),
+      onExportCladogramSvg: () => this.exportCladogramSvg(),
+      onExportTelemetryCsv: () => this.exportTelemetryCsv(),
       onSelectScenario: (id) => this.loadScenario(id),
       onSpawnSpecimen: (sp) => this.releaseFromJar(sp),
       onDeleteSpecimen: (id) => {
@@ -710,6 +717,39 @@ export class PelagosApp {
       magnification: this.camera.getMagnification(),
     });
     this.showToast('Saved darkfield specimen plate PNG');
+  }
+
+  private exportCladogramSvg(): void {
+    const frame = this.sim.getFrame();
+    const obs = this.sim.getObservatory();
+    const title = frame.puzzle
+      ? `Trial ${frame.puzzle.index + 1}: ${frame.puzzle.title}`
+      : getScenarioById(frame.scenarioId).name;
+    const slug = frame.puzzle
+      ? `trial-${frame.puzzle.index + 1}-${frame.puzzle.puzzleId}`
+      : frame.scenarioId;
+    const svg = buildCladogramMonographSvg(obs, title);
+    downloadTextArtifact(
+      svg,
+      `pelagos-cladogram-${slug}-gen${obs.maxGeneration}.svg`,
+      'image/svg+xml;charset=utf-8'
+    );
+    this.showToast('Saved cladogram SVG monograph');
+  }
+
+  private exportTelemetryCsv(): void {
+    const frame = this.sim.getFrame();
+    const obs = this.sim.getObservatory();
+    const slug = frame.puzzle
+      ? `trial-${frame.puzzle.index + 1}-${frame.puzzle.puzzleId}`
+      : frame.scenarioId;
+    const csv = buildTelemetryCsv(obs);
+    downloadTextArtifact(
+      csv,
+      `pelagos-telemetry-${slug}-t${obs.tick}.csv`,
+      'text/csv;charset=utf-8'
+    );
+    this.showToast('Saved telemetry CSV');
   }
 
   private async exportBiosphereFile(): Promise<void> {

@@ -20,6 +20,7 @@ function makePoint(overrides: Partial<TelemetryPoint>): TelemetryPoint {
     meanBrainSize: 7.2,
     meanTempPref: 0.3,
     meanNutrients: 0.48,
+    reefCoveragePct: 0,
     ...overrides,
   };
 }
@@ -140,5 +141,33 @@ describe('EcologyDetector & Fossil Record Taxonomy', () => {
     expect(bulletin).not.toBeNull();
     expect(bulletin!.kind).toBe('symbiosis');
     expect(bulletin!.title).toContain('Cleaning station');
+  });
+
+  it('detects living biogeomorphology accretion and bio-erosion milestones with cooldowns', () => {
+    const tax = new TaxonomyRegistry();
+    const detector = new EcologyDetector();
+    const pts = [
+      makePoint({ tick: 180, reefCoveragePct: 4.2 }),
+      makePoint({ tick: 240, reefCoveragePct: 5.8 }),
+    ];
+
+    const accrete = detector.evaluate(240, 3, pts, tax, [], 14, 0);
+    expect(accrete).not.toBeNull();
+    expect(accrete!.kind).toBe('geomorph');
+    expect(accrete!.title).toContain('Living coral accretion');
+    expect(accrete!.detail).toContain('5.8%');
+
+    // Suppressed during 780-tick geomorph cooldown
+    expect(detector.evaluate(360, 4, pts, tax, [], 30, 20)).toBeNull();
+
+    // After cooldown expires, bio-erosion milestone fires when erosion delta >= 12
+    const erodePts = [
+      makePoint({ tick: 1000, reefCoveragePct: 5.5 }),
+      makePoint({ tick: 1060, reefCoveragePct: 4.9 }),
+    ];
+    const erode = detector.evaluate(1060, 6, erodePts, tax, [], 16, 15);
+    expect(erode).not.toBeNull();
+    expect(erode!.kind).toBe('geomorph');
+    expect(erode!.title).toContain('Reef bio-erosion');
   });
 });

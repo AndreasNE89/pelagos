@@ -275,6 +275,14 @@ void main() {
     // Wet translucent mineral rim highlight + shimmering living shoreline algae biofilm + subtle darkfield prism rim
     float bio = sampleSmooth(uBiofilm, uv).r;
     vec3 rimCol = mix(vec3(0.34, 0.58, 0.60), vec3(0.28, 0.84, 0.62), clamp(bio * 1.4, 0.0, 1.0));
+    // Warm pearlescent-coral biomineral calcification shimmer on mature sunlit biofilm margins
+    float coralCalc = smoothstep(0.45, 0.88, bio) * smoothstep(0.22, 0.72, localSun);
+    if (coralCalc > 0.005) {
+      float pearlShimmer = 0.72 + 0.28 * sin(uTime * 1.7 + (uv.x * 46.0 - uv.y * 34.0) + mineral * 5.0);
+      vec3 coralRim = mix(vec3(0.92, 0.76, 0.62), vec3(0.96, 0.89, 0.79), lit);
+      rimCol = mix(rimCol, coralRim, coralCalc * 0.68);
+      col += coralRim * rim * coralCalc * pearlShimmer * 0.34;
+    }
     vec3 prismRim = vec3(0.09 * lit, 0.04, 0.11 * (1.0 - lit));
     col += (rimCol + prismRim) * rim * (0.34 + 0.48 * lit + bio * 0.55);
   } else {

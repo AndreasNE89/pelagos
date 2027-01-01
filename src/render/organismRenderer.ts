@@ -51,6 +51,10 @@ export interface OverlayState {
   mode: OpticalMode;
 }
 
+const CALCIFY_OUTER_DASH = [2.2, 4.4];
+const CALCIFY_INNER_DASH = [1.5, 5.5];
+const EMPTY_DASH: number[] = [];
+
 /** Create a zero-allocation reusable visual genome shell hydrated from packed worker floats. */
 function createVisualGenomeShell(): Genome {
   return {
@@ -929,6 +933,21 @@ export class OrganismRenderer {
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.radius * 0.62, 0, Math.PI * 2);
         ctx.stroke();
+      } else if (p.kind === 'calcify') {
+        ctx.strokeStyle = `rgba(240, 224, 196, ${(alpha * 0.64).toFixed(3)})`;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash(CALCIFY_OUTER_DASH);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(116, 214, 202, ${(alpha * 0.42).toFixed(3)})`;
+        ctx.lineWidth = 0.9;
+        ctx.setLineDash(CALCIFY_INNER_DASH);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius * 0.72, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash(EMPTY_DASH);
       } else {
         ctx.strokeStyle = `hsla(${p.hue}, 74%, 76%, ${(alpha * 0.55).toFixed(3)})`;
         ctx.lineWidth = 1.1;

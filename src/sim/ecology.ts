@@ -14,6 +14,7 @@ const COOLDOWNS: Record<EcologyEventKind, number> = {
   dominance: 900,
   swarm: 600,
   symbiosis: 660,
+  geomorph: 780,
 };
 
 /**
@@ -23,10 +24,14 @@ const COOLDOWNS: Record<EcologyEventKind, number> = {
 export class EcologyDetector {
   private lastFired: Map<EcologyEventKind, number> = new Map();
   private lastDominantSpeciesId: number | null = null;
+  private lastAccretedMilestone = 0;
+  private lastErodedMilestone = 0;
 
   reset(): void {
     this.lastFired.clear();
     this.lastDominantSpeciesId = null;
+    this.lastAccretedMilestone = 0;
+    this.lastErodedMilestone = 0;
   }
 
   private isReady(kind: EcologyEventKind, tick: number): boolean {
@@ -56,7 +61,9 @@ export class EcologyDetector {
     maxGeneration: number,
     telemetry: readonly TelemetryPoint[],
     taxonomy: TaxonomyRegistry,
-    creatures: readonly Creature[]
+    creatures: readonly Creature[],
+    totalReefAccreted = 0,
+    totalReefEroded = 0
   ): EcologicalBulletin | null {
     if (tick < 150 || telemetry.length < 2) return null;
 
@@ -242,6 +249,34 @@ export class EcologyDetector {
           tick,
           maxGeneration,
           196
+        );
+      }
+    }
+
+    // 8. Living biogeomorphology milestones (coral reef accretion & armored bio-erosion)
+    if (this.isReady('geomorph', tick)) {
+      const accreteDelta = totalReefAccreted - this.lastAccretedMilestone;
+      const erodeDelta = totalReefEroded - this.lastErodedMilestone;
+      if (accreteDelta >= 12 && accreteDelta >= erodeDelta) {
+        this.lastAccretedMilestone = totalReefAccreted;
+        return this.fire(
+          'geomorph',
+          'Living coral accretion',
+          `Sunlit reef biofilms calcified +${totalReefAccreted} coral cells (${latest.reefCoveragePct.toFixed(1)}% reef cover)`,
+          tick,
+          maxGeneration,
+          38
+        );
+      }
+      if (erodeDelta >= 12) {
+        this.lastErodedMilestone = totalReefEroded;
+        return this.fire(
+          'geomorph',
+          'Reef bio-erosion',
+          `Armored grazers carved ${totalReefEroded} reef margin cells into mineral-rich currents`,
+          tick,
+          maxGeneration,
+          172
         );
       }
     }

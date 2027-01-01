@@ -28,7 +28,7 @@ const TOOL_DISPLAY: Record<ToolId, string> = {
 };
 
 /**
- * Manages the Field Trials HUD card, 8-trial Field Trials Atlas modal,
+ * Manages the Field Trials HUD card, Field Trials Atlas modal,
  * and Par Medallion victory / retry result overlay.
  * Updates live objective counters in-place so active ticks never drop button clicks.
  */
@@ -76,7 +76,7 @@ export class PuzzleHud {
     this.hudEl.innerHTML = `
       <div class="trial-hud-head">
         <div class="trial-hud-title-wrap">
-          <span class="trial-step-num num" data-ref="step">1/8</span>
+          <span class="trial-step-num num" data-ref="step">1/${PUZZLES.length}</span>
           <h2 class="trial-hud-title" data-ref="title"></h2>
         </div>
         <button class="icon-btn" data-act="toggle-collapse" title="Minimize trial panel" aria-label="Minimize trial panel">−</button>
@@ -149,7 +149,7 @@ export class PuzzleHud {
       this.trapDialogTab(this.resultBackdropEl, e);
     });
 
-    // 3. Field Trials Atlas Modal (8-trial campaign map)
+    // 3. Field Trials Atlas Modal (campaign map)
     this.atlasBackdropEl = document.createElement('div');
     this.atlasBackdropEl.className = 'trial-modal-backdrop hidden';
     this.atlasBackdropEl.tabIndex = -1;

@@ -33,6 +33,11 @@ export interface CreatureFluidEnv {
   gradAy: number;
 }
 
+const NO_EROSION: Readonly<{ eroded: boolean; nutrientReleased: number }> = Object.freeze({
+  eroded: false,
+  nutrientReleased: 0,
+});
+
 /**
  * 2D Eulerian Navier-Stokes incompressible fluid solver with:
  * - Semi-Lagrangian advection (obstacle-aware ray clamping)
@@ -74,6 +79,12 @@ export class FluidField {
   solid: Uint8Array;
   solidDensity: Float32Array;
   biofilm: Float32Array;
+  private solidScratch: Float32Array;
+
+  // Living biogeomorphology counters (accreted / bio-eroded reef cells)
+  accretedCells = 0;
+  erodedCells = 0;
+  reefCoveragePct = 0;
 
   // Cached global stats
   meanKineticEnergy = 0;
@@ -105,6 +116,7 @@ export class FluidField {
     this.solid = new Uint8Array(this.size);
     this.solidDensity = new Float32Array(this.size);
     this.biofilm = new Float32Array(this.size);
+    this.solidScratch = new Float32Array(this.size);
 
     this.reset(0.26);
   }
@@ -128,6 +140,10 @@ export class FluidField {
     this.solid.fill(0);
     this.solidDensity.fill(0);
     this.biofilm.fill(0);
+    this.solidScratch.fill(0);
+    this.accretedCells = 0;
+    this.erodedCells = 0;
+    this.reefCoveragePct = 0;
     this.meanKineticEnergy = 0;
     this.meanNutrients = 0.42;
   }
@@ -283,7 +299,8 @@ export class FluidField {
         const touchesRock = solid[kL] || solid[kR] || solid[kU] || solid[kD];
         if (touchesRock) {
           const sunLocalRock = (i < halfCols ? sunlightWest : sunlightEast) * depthFactor;
-          const growth = (0.045 * sunLocalRock + 0.03 * Math.max(0, cT - 0.35)) * nutrientRegen * dt;
+          const nutrientFuel = Math.max(nutrientRegen, Math.min(1.8, cN * 1.25));
+          const growth = (0.048 * sunLocalRock + 0.032 * Math.max(0, cT - 0.35)) * nutrientFuel * dt;
           this.biofilm[k] = clamp(this.biofilm[k] + growth * (1 - this.biofilm[k]), 0, 1.0);
           // Mature reef biofilm gently sheds trace dissolved nutrients into passing currents
           if (this.biofilm[k] > 0.35) {
@@ -1032,6 +1049,184 @@ export class FluidField {
     const i = clamp(Math.floor((wx / WORLD_WIDTH) * this.cols), 0, this.cols - 1);
     const j = clamp(Math.floor((wy / WORLD_HEIGHT) * this.rows), 0, this.rows - 1);
     return this.solid[j * this.cols + i] === 1;
+  }
+
+  /** Compute current percentage (0..100) of fluid grid cells occupied by solid basalt/coral reef. */
+  computeReefCoveragePct(): number {
+    let solidCount = 0;
+    const solid = this.solid;
+    const size = this.size;
+    for (let k = 0; k < size; k++) {
+      if (solid[k]) solidCount++;
+    }
+    const pct = size > 0 ? (solidCount / size) * 100 : 0;
+    this.reefCoveragePct = pct;
+    return pct;
+  }
+
+  /**
+   * Living biogeomorphology pass: sunlit, nutrient-rich biofilms bordering basalt reefs
+   * gradually precipitate calcareous coral crust into new solid reef cells (capped at 36% tank coverage).
+   * Uses pre-allocated `solidScratch` for isotropic, zero-GC stepping.
+   */
+  stepBiogeomorphology(
+    dt: number,
+    growthRate: number,
+    sunWest: number,
+    sunEast: number
+  ): { accreted: number; lastAccreteX: number; lastAccreteY: number } {
+    const cols = this.cols;
+    const rows = this.rows;
+    const size = this.size;
+    const solid = this.solid;
+    const solidDensity = this.solidDensity;
+    const scratch = this.solidScratch;
+    const biofilm = this.biofilm;
+    const nutrients = this.nutrients;
+    const u = this.u;
+    const v = this.v;
+
+    let solidCount = 0;
+    for (let k = 0; k < size; k++) {
+      if (solid[k]) solidCount++;
+    }
+    const maxSolidCells = Math.floor(0.36 * size);
+    this.reefCoveragePct = size > 0 ? (solidCount / size) * 100 : 0;
+
+    if (growthRate <= 0 || dt <= 0 || solidCount === 0 || solidCount >= maxSolidCells) {
+      return { accreted: 0, lastAccreteX: 0, lastAccreteY: 0 };
+    }
+
+    scratch.set(solidDensity);
+    const halfCols = cols * 0.5;
+    const speedLimSq = 150 * 150;
+    let accreted = 0;
+    let lastAccreteX = 0;
+    let lastAccreteY = 0;
+
+    // Pass 1: accumulate calcareous crust against pre-step solid topology
+    for (let j = 2; j < rows - 2; j++) {
+      const rowOff = j * cols;
+      const depthFactor = 1.08 - 0.24 * (j / rows);
+      for (let i = 2; i < cols - 2; i++) {
+        const k = rowOff + i;
+        if (solid[k]) continue;
+        if (!solid[k - 1] && !solid[k + 1] && !solid[k - cols] && !solid[k + cols]) continue;
+
+        const localSun = (i < halfCols ? sunWest : sunEast) * depthFactor;
+        if (localSun <= 0.25) continue;
+
+        const bio = biofilm[k];
+        const nut = nutrients[k];
+        if (bio <= 0.28 || nut <= 0.22) continue;
+
+        const spdSq = u[k] * u[k] + v[k] * v[k];
+        if (spdSq >= speedLimSq) continue;
+
+        const delta = dt * growthRate * (0.04 + 0.08 * bio * Math.min(1.5, nut));
+        scratch[k] = clamp(solidDensity[k] + delta, 0, 1);
+        biofilm[k] = clamp(bio + delta * 0.35, 0, 1);
+      }
+    }
+
+    // Pass 2: commit scratch densities and promote cells crossing >= 0.5 (honoring 36% cap)
+    for (let j = 2; j < rows - 2; j++) {
+      const rowOff = j * cols;
+      for (let i = 2; i < cols - 2; i++) {
+        const k = rowOff + i;
+        const nextD = scratch[k];
+        if (nextD === solidDensity[k]) continue;
+
+        if (!solid[k] && nextD >= 0.5) {
+          if (solidCount >= maxSolidCells) {
+            solidDensity[k] = Math.min(solidDensity[k], 0.49);
+            continue;
+          }
+          solidDensity[k] = nextD;
+          solid[k] = 1;
+          u[k] = 0;
+          v[k] = 0;
+          nutrients[k] = 0;
+          this.pheromoneA[k] = 0;
+          this.pheromoneB[k] = 0;
+          solidCount++;
+          accreted++;
+          this.accretedCells++;
+          lastAccreteX = (i + 0.5) * this.cellW;
+          lastAccreteY = (j + 0.5) * this.cellH;
+        } else {
+          solidDensity[k] = nextD;
+        }
+      }
+    }
+
+    this.reefCoveragePct = size > 0 ? (solidCount / size) * 100 : 0;
+    return { accreted, lastAccreteX, lastAccreteY };
+  }
+
+  /**
+   * Armored benthic grazers & filter feeders scrape calcareous reef edges, gradually
+   * bio-eroding solid margin cells back into open water while liberating dissolved mineral nutrients.
+   */
+  bioErodeAt(
+    wx: number,
+    wy: number,
+    strength: number,
+    growthRate = 1.0
+  ): { eroded: boolean; nutrientReleased: number } {
+    const rate = strength * growthRate;
+    if (rate <= 0) return NO_EROSION;
+
+    const cols = this.cols;
+    const rows = this.rows;
+    const solid = this.solid;
+    const ci = clamp(Math.floor((wx / WORLD_WIDTH) * cols), 1, cols - 2);
+    const cj = clamp(Math.floor((wy / WORLD_HEIGHT) * rows), 1, rows - 2);
+
+    // Search center cell then 4-connected neighbors for an interior solid edge cell
+    let targetK = -1;
+    let targetI = -1;
+    let targetJ = -1;
+    for (let dir = 0; dir < 5; dir++) {
+      const i = dir === 1 ? ci - 1 : dir === 2 ? ci + 1 : ci;
+      const j = dir === 3 ? cj - 1 : dir === 4 ? cj + 1 : cj;
+      // Never carve outer border margin
+      if (i <= 1 || i >= cols - 2 || j <= 1 || j >= rows - 2) continue;
+      const k = j * cols + i;
+      if (!solid[k]) continue;
+      // Must be a solid margin cell bordering at least one open water neighbor
+      if (!solid[k - 1] || !solid[k + 1] || !solid[k - cols] || !solid[k + cols]) {
+        targetK = k;
+        targetI = i;
+        targetJ = j;
+        break;
+      }
+    }
+
+    if (targetK < 0) return NO_EROSION;
+
+    const dec = rate * 0.45;
+    const nextD = Math.max(0, this.solidDensity[targetK] - dec);
+    this.solidDensity[targetK] = nextD;
+
+    let eroded = false;
+    if (nextD < 0.5) {
+      solid[targetK] = 0;
+      this.erodedCells++;
+      eroded = true;
+    }
+
+    const nutrientReleased = clamp(dec * 0.55 + (eroded ? 0.18 : 0.03), 0.02, 0.45);
+    this.addNutrient(wx, wy, nutrientReleased, 28);
+    if (eroded) {
+      const tx = (targetI + 0.5) * this.cellW;
+      const ty = (targetJ + 0.5) * this.cellH;
+      this.nutrients[targetK] = clamp(this.nutrients[targetK] + nutrientReleased * 0.7, 0, 2.4);
+      this.addNutrient(tx, ty, nutrientReleased * 0.6, 26);
+      this.computeReefCoveragePct();
+    }
+
+    return { eroded, nutrientReleased };
   }
 
   /** Smooth repulsion vector pushing away from nearby basalt obstacles so organisms glide organically along reefs. */
