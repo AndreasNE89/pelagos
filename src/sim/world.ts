@@ -13,12 +13,14 @@ import {
   FoodWebEdge,
   Genome,
   HydrothermalVent,
+  PuzzleStatePacket,
   ReefTemplateId,
   ScenarioDefinition,
   ScenarioWorldBuilder,
   SimEvent,
   TRAIL_CAPACITY,
   TelemetryPoint,
+  ToolId,
   VisualPulse,
   WORLD_HEIGHT,
   WORLD_WIDTH,
@@ -55,6 +57,16 @@ import { TaxonomyRegistry } from './taxonomy';
 import { EcologyDetector } from './ecology';
 import { evaluateChallenges } from './challenges';
 import { stampReefTemplate } from './reefTemplates';
+import {
+  PuzzleDefinition,
+  PuzzleRuntime,
+  PuzzleSetupHelper,
+  canUsePuzzleTool,
+  consumePuzzleTool,
+  createPuzzleRuntime,
+  evaluatePuzzleStep,
+  refundPuzzleTool,
+} from './puzzles';
 
 const GRID_COLS = 32;
 const GRID_ROWS = 18;
@@ -106,6 +118,11 @@ export class PelagosWorld {
   telemetry: TelemetryPoint[] = [];
   epochHistory: EpochKeyframe[] = [];
   completedChallengeIds: Set<string> = new Set();
+  totalReefEchoes = 0;
+
+  activePuzzle: PuzzleDefinition | null = null;
+  puzzleRuntime: PuzzleRuntime | null = null;
+  puzzlePacket: PuzzleStatePacket | null = null;
 
   /** Per-frame events drained by the audio engine & UI. */
   pendingEvents: SimEvent[] = [];
@@ -212,6 +229,9 @@ export class PelagosWorld {
     this.taxonomy.reset();
     this.ecology.reset();
     this.latestBulletin = null;
+    this.activePuzzle = null;
+    this.puzzleRuntime = null;
+    this.puzzlePacket = null;
 
     this.creatures = [];
     this.detritus = [];
@@ -317,6 +337,229 @@ export class PelagosWorld {
     this.taxonomy.addNote(0, 1, 'milestone', `Experiment "${scenario.name}" initialized with ${this.creatures.length} organisms`);
     this.recordTelemetry();
     this.captureEpoch('Origin');
+  }
+
+  /** Fast O(clades) living species count with zero array allocations. */
+  getLivingSpeciesCount(): number {
+    let n = 0;
+    for (const c of this.taxonomy.clades.values()) {
+      if (c.livingCount > 0) n++;
+    }
+    return n;
+  }
+
+  /** Initialize a handcrafted hydrodynamic / evolutionary puzzle trial deterministically. */
+  loadPuzzle(puzzle: PuzzleDefinition, runId = 1): void {
+    this.scenarioId = puzzle.id;
+    this.rng = new PRNG(puzzle.seed);
+    this.config = { ...createDefaultConfig(), ...puzzle.config };
+    this.fluid.reset(this.config.ambientTemp);
+    this.taxonomy.reset();
+    this.ecology.reset();
+    this.latestBulletin = null;
+
+    this.creatures = [];
+    this.detritus = [];
+    this.vents = [];
+    this.jets = [];
+    this.pulses = [];
+    this.resetAcoustics();
+    this.telemetry = [];
+    this.epochHistory = [];
+    this.completedChallengeIds.clear();
+    this.foodWebEdges.clear();
+    this.lastEpochCaptureTick = 0;
+    this.pendingEvents = [];
+    this.tick = 0;
+    this.simTime = 0;
+    this.maxGeneration = 1;
+    this.nextCreatureId = 1;
+    this.nextVentId = 1;
+    this.nextJetId = 1;
+
+    this.activePuzzle = puzzle;
+    this.puzzleRuntime = createPuzzleRuntime(puzzle, runId);
+
+    const archetypeSpecies = new Map<ArchetypeId, number>();
+
+    const pickOpenPoint = (x: number, y: number, spread: number): { x: number; y: number } | null => {
+      for (let attempt = 0; attempt < 28; attempt++) {
+        const ang = this.rng.range(0, Math.PI * 2);
+        const r = Math.sqrt(this.rng.next()) * spread;
+        const cx = clamp(x + Math.cos(ang) * r, 36, WORLD_WIDTH - 36);
+        const cy = clamp(y + Math.sin(ang) * r, 36, WORLD_HEIGHT - 36);
+        if (!this.fluid.isSolidWorld(cx, cy)) return { x: cx, y: cy };
+      }
+      return this.fluid.isSolidWorld(x, y) ? null : { x, y };
+    };
+
+    const helper: PuzzleSetupHelper = {
+      addVent: (x, y, strength = 1.0, radius = 48) => {
+        this.addVent(x, y, strength, radius);
+      },
+      addJet: (x, y, angle, strength = 1.0, radius = 56) => {
+        this.addJet(x, y, angle, strength, radius);
+      },
+      drawRockLine: (x0, y0, x1, y1, radius) => {
+        const dist = Math.hypot(x1 - x0, y1 - y0);
+        const steps = Math.max(1, Math.ceil(dist / (radius * 0.45)));
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps;
+          this.fluid.setSolidDisk(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, radius, true);
+        }
+      },
+      drawRockDisk: (x, y, radius) => {
+        this.fluid.setSolidDisk(x, y, radius, true);
+      },
+      seedNutrientBloom: (x, y, amount, radius) => {
+        this.fluid.addNutrient(x, y, amount, radius);
+        this.spawnDetritusCluster(x, y, 6, radius * 0.6, 162, 11);
+      },
+      setUniformNutrients: (level) => {
+        this.fluid.nutrients.fill(level);
+      },
+      setRegionNutrients: (xMin, xMax, level) => {
+        for (let j = 0; j < this.fluid.rows; j++) {
+          const rowOff = j * this.fluid.cols;
+          for (let i = 0; i < this.fluid.cols; i++) {
+            const wx = (i + 0.5) * this.fluid.cellW;
+            if (wx >= xMin && wx <= xMax) {
+              this.fluid.nutrients[rowOff + i] = level;
+            }
+          }
+        }
+      },
+      spawnArchetype: (archetype, x, y, count, spread) => {
+        for (let i = 0; i < count; i++) {
+          const pt = pickOpenPoint(x, y, spread);
+          if (!pt) continue;
+          const existingId = archetypeSpecies.get(archetype);
+          if (existingId === undefined) {
+            const g = createArchetypeGenome(archetype, this.rng);
+            const clade = this.taxonomy.registerFounder(g, 0, 1, null);
+            archetypeSpecies.set(archetype, clade.id);
+            const c = this.createCreatureObject(g, pt.x, pt.y, clade.id, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.58, 0.85);
+            this.creatures.push(c);
+          } else {
+            const clade = this.taxonomy.clades.get(existingId)!;
+            const variant = mutateGenome(clade.founderGenome, 0.06, this.rng);
+            this.taxonomy.recordBirthInExisting(existingId);
+            const c = this.createCreatureObject(variant, pt.x, pt.y, existingId, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.58, 0.85);
+            this.creatures.push(c);
+          }
+        }
+      },
+      spawnWoundedPredators: (x, y, count, spread) => {
+        const gBase = createArchetypeGenome('predator', this.rng);
+        gBase.bodyScale = 1.42;
+        gBase.trophic = 0.86;
+        const clade = this.taxonomy.registerFounder(gBase, 0, 1, null);
+        for (let i = 0; i < count; i++) {
+          const pt = pickOpenPoint(x, y, spread);
+          if (!pt) continue;
+          if (i > 0) this.taxonomy.recordBirthInExisting(clade.id);
+          const g = i === 0 ? gBase : mutateGenome(gBase, 0.04, this.rng);
+          const c = this.createCreatureObject(g, pt.x, pt.y, clade.id, null, 1);
+          c.health = c.maxHealth * 0.44;
+          c.energy = c.maxEnergy * 0.74;
+          c.mateCooldown = 40;
+          this.creatures.push(c);
+        }
+      },
+      spawnColdThermophiles: (x, y, count, spread) => {
+        const gBase = createArchetypeGenome('thermophile', this.rng);
+        gBase.preferredTemp = 0.62;
+        gBase.tempTolerance = 0.17;
+        const clade = this.taxonomy.registerFounder(gBase, 0, 1, null);
+        for (let i = 0; i < count; i++) {
+          const pt = pickOpenPoint(x, y, spread);
+          if (!pt) continue;
+          if (i > 0) this.taxonomy.recordBirthInExisting(clade.id);
+          const g = i === 0 ? gBase : mutateGenome(gBase, 0.05, this.rng);
+          g.preferredTemp = 0.62;
+          g.tempTolerance = 0.17;
+          const c = this.createCreatureObject(g, pt.x, pt.y, clade.id, null, 1);
+          c.energy = c.maxEnergy * 0.65;
+          c.health = c.maxHealth * 0.8;
+          this.creatures.push(c);
+        }
+      },
+      spawnSingleCladeFounders: (archetype, x, y, count, spread) => {
+        const gBase = createArchetypeGenome(archetype, this.rng);
+        const clade = this.taxonomy.registerFounder(gBase, 0, 1, null);
+        for (let i = 0; i < count; i++) {
+          const pt = pickOpenPoint(x, y, spread);
+          if (!pt) continue;
+          if (i > 0) this.taxonomy.recordBirthInExisting(clade.id);
+          const g = i === 0 ? gBase : mutateGenome(gBase, 0.03, this.rng);
+          const c = this.createCreatureObject(g, pt.x, pt.y, clade.id, null, 1);
+          c.energy = c.maxEnergy * this.rng.range(0.62, 0.88);
+          this.creatures.push(c);
+        }
+      },
+    };
+
+    puzzle.setup(helper);
+
+    // Pre-warm fluid vents/jets lightly so frame 0 renders crisp flows while keeping tick === 0
+    for (let w = 0; w < 10; w++) {
+      this.stepVents(FIXED_DT);
+      this.stepJets(FIXED_DT);
+      this.fluid.step(
+        FIXED_DT,
+        this.config.viscosity,
+        this.config.vorticity,
+        this.config.ambientTemp,
+        this.config.currentProfile,
+        this.config.sunlight * this.config.westSunlightMultiplier,
+        this.config.sunlight * this.config.eastSunlightMultiplier,
+        this.config.nutrientRegen,
+        this.simTime
+      );
+      this.simTime += FIXED_DT;
+    }
+
+    this.taxonomy.addNote(0, 1, 'milestone', `Trial "${puzzle.title}" initialized`);
+    this.recordTelemetry();
+    this.captureEpoch('Origin');
+    this.refreshPuzzlePacket();
+  }
+
+  /** Check whether a wet-lab tool can currently be used (always true in Sandbox mode). */
+  canUseTool(tool: ToolId): { ok: boolean; reason?: string } {
+    if (!this.activePuzzle || !this.puzzleRuntime) return { ok: true };
+    return canUsePuzzleTool(this.activePuzzle, this.puzzleRuntime, tool);
+  }
+
+  recordPuzzleToolUse(tool: ToolId, countAction = true): void {
+    if (!this.activePuzzle || !this.puzzleRuntime) return;
+    consumePuzzleTool(this.activePuzzle, this.puzzleRuntime, tool, countAction);
+    this.refreshPuzzlePacket();
+  }
+
+  refundPuzzleToolUse(tool: ToolId): void {
+    if (!this.activePuzzle || !this.puzzleRuntime) return;
+    refundPuzzleTool(this.activePuzzle, this.puzzleRuntime, tool);
+    this.refreshPuzzlePacket();
+  }
+
+  recordPuzzleSonarPing(): void {
+    if (!this.activePuzzle || !this.puzzleRuntime) return;
+    if (this.puzzleRuntime.status === 'playing') {
+      this.puzzleRuntime.actionsUsed++;
+      this.refreshPuzzlePacket();
+    }
+  }
+
+  refreshPuzzlePacket(): void {
+    if (!this.activePuzzle || !this.puzzleRuntime) {
+      this.puzzlePacket = null;
+      return;
+    }
+    const res = evaluatePuzzleStep(this, this.activePuzzle, this.puzzleRuntime);
+    this.puzzlePacket = res.packet;
   }
 
   /** Apply a deterministic hydrodynamic reef blueprint onto the live tank. */
@@ -460,6 +703,9 @@ export class PelagosWorld {
     try {
       for (let i = 0; i < count; i++) {
         this.step(dt);
+        if (this.puzzleRuntime && this.puzzleRuntime.status !== 'playing') {
+          break;
+        }
         if (i > 0 && i % 250 === 0) {
           this.captureEpoch();
         }
@@ -654,6 +900,9 @@ export class PelagosWorld {
     this.taxonomy.reset();
     this.ecology.reset();
     this.latestBulletin = null;
+    this.activePuzzle = null;
+    this.puzzleRuntime = null;
+    this.puzzlePacket = null;
 
     this.creatures = [];
     this.detritus = [];
@@ -1002,8 +1251,8 @@ export class PelagosWorld {
       }
     }
 
-    // 7. Gentle spontaneous spore rescue if ecosystem collapses near zero while resources exist
-    if (this.creatures.length < 5 && this.tick % 90 === 0 && (this.config.sunlight > 0.1 || this.vents.length > 0)) {
+    // 7. Gentle spontaneous spore rescue if ecosystem collapses near zero while resources exist (Sandbox only)
+    if (!this.activePuzzle && this.creatures.length < 5 && this.tick % 90 === 0 && (this.config.sunlight > 0.1 || this.vents.length > 0)) {
       this.seedPioneerSpore();
     }
 
@@ -1022,6 +1271,52 @@ export class PelagosWorld {
       this.rollAcousticBuckets();
       this.recordTelemetry();
     }
+
+    // 10. Real-time puzzle objective evaluation (Field Trials mode)
+    if (this.activePuzzle && this.puzzleRuntime) {
+      const prevStatus = this.puzzleRuntime.status;
+      const res = evaluatePuzzleStep(this, this.activePuzzle, this.puzzleRuntime);
+      this.puzzlePacket = res.packet;
+      if (prevStatus === 'playing') {
+        if (res.justWon) {
+          this.taxonomy.addNote(
+            this.tick,
+            this.maxGeneration,
+            'milestone',
+            `Solved trial "${this.activePuzzle.title}" (${res.packet.starsEarned}★ in ${(this.tick / 30).toFixed(1)}s)`
+          );
+          this.pendingEvents.push({
+            type: 'puzzle-win',
+            x: WORLD_WIDTH * 0.5,
+            y: WORLD_HEIGHT * 0.5,
+            hue: 162,
+            intensity: 1,
+          });
+        } else if (res.justFailed) {
+          this.taxonomy.addNote(
+            this.tick,
+            this.maxGeneration,
+            'extinction',
+            `Trial failed: ${res.packet.failReason ?? 'Time elapsed'}`
+          );
+          this.pendingEvents.push({
+            type: 'puzzle-fail',
+            x: WORLD_WIDTH * 0.5,
+            y: WORLD_HEIGHT * 0.5,
+            hue: 12,
+            intensity: 0.85,
+          });
+        } else if (res.newlyCompletedObjective) {
+          this.pendingEvents.push({
+            type: 'objective',
+            x: WORLD_WIDTH * 0.5,
+            y: WORLD_HEIGHT * 0.5,
+            hue: 168,
+            intensity: 0.75,
+          });
+        }
+      }
+    }
   }
 
   private resetAcoustics(): void {
@@ -1029,6 +1324,7 @@ export class PelagosWorld {
     this.acousticWriteIdx = 0;
     this.acousticCallsInBucket = 0;
     this.acousticEchoesInBucket = 0;
+    this.totalReefEchoes = 0;
     this.acousticBucketIdx = 0;
     this.acousticBucketsFilled = 0;
     this.acousticCallsBuckets.fill(0);
@@ -1071,6 +1367,7 @@ export class PelagosWorld {
     w.alpha = echo.alpha;
     w.reflectedMask = 0x3f;
     this.acousticEchoesInBucket++;
+    this.totalReefEchoes++;
 
     if (this.tick - this.lastEchoEventTick >= 16) {
       this.lastEchoEventTick = this.tick;

@@ -1,5 +1,6 @@
 import { SimClient } from '../sim/simClient';
 import { SCENARIOS, getScenarioById } from '../sim/scenarios';
+import { PUZZLES, getPuzzleById, getPuzzleIndex } from '../sim/puzzles';
 import { REEF_TEMPLATES } from '../sim/reefTemplates';
 import {
   ArchetypeId,
@@ -8,6 +9,7 @@ import {
   FLUID_ROWS,
   Genome,
   OpticalMode,
+  PuzzleStatePacket,
   ReefTemplateId,
   SavedSpecimen,
   ToolId,
@@ -25,7 +27,14 @@ import { HydrophoneAudio } from '../audio/hydrophone';
 import { SpecimenInspector } from './inspector';
 import { ObservatoryDrawer } from './observatory';
 import { GenomeLab } from './genomeLab';
+import { PuzzleHud } from './puzzleHud';
 import { createSavedSpecimen, loadSpecimenJar, saveSpecimenJar } from './jarStorage';
+import {
+  TrialProgressMap,
+  getSolvedCount,
+  loadTrialProgress,
+  recordTrialVictory,
+} from './puzzleStorage';
 
 /**
  * Top-level Pelagos interactive microscopy studio controller.
@@ -43,12 +52,16 @@ export class PelagosApp {
   private inspector: SpecimenInspector;
   private observatory: ObservatoryDrawer;
   private genomeLab: GenomeLab;
+  private puzzleHud: PuzzleHud;
 
   private stageEl: HTMLElement;
   private fluidCanvas: HTMLCanvasElement;
   private organismCanvas: HTMLCanvasElement;
 
   private scenarioSelect!: HTMLSelectElement;
+  private trialPickerBtn!: HTMLButtonElement;
+  private modeSandboxBtn!: HTMLButtonElement;
+  private modeTrialsBtn!: HTMLButtonElement;
   private censusEl!: HTMLElement;
   private statusToastEl!: HTMLElement;
   private bulletinEl!: HTMLButtonElement;
@@ -62,6 +75,14 @@ export class PelagosApp {
   private clipBtn: HTMLButtonElement | null = null;
   private guideBtn!: HTMLButtonElement;
   private obsBtn!: HTMLButtonElement;
+  private toolButtons = new Map<ToolId, HTMLButtonElement>();
+
+  private playMode: 'sandbox' | 'trials' = 'sandbox';
+  private activePuzzleId: string = PUZZLES[0].id;
+  private lastSandboxScenarioId: string = SCENARIOS[0].id;
+  private trialProgress: TrialProgressMap = {};
+  private lastPuzzleDockSig = '';
+  private feedStrokeAllowed = false;
 
   private mode: OpticalMode = 'darkfield';
   private activeTool: ToolId = 'observe';
@@ -121,6 +142,24 @@ export class PelagosApp {
     this.audio = new HydrophoneAudio();
     this.clipRecorder = new ClipRecorder();
     this.jar = loadSpecimenJar();
+    this.trialProgress = loadTrialProgress();
+
+    this.puzzleHud = new PuzzleHud(this.trialProgress, {
+      onSelectPuzzle: (puzzleId) => this.startPuzzle(puzzleId),
+      onRetryPuzzle: () => this.startPuzzle(this.activePuzzleId),
+      onNextPuzzle: () => {
+        const idx = getPuzzleIndex(this.activePuzzleId);
+        const next = PUZZLES[(idx + 1) % PUZZLES.length];
+        this.startPuzzle(next.id);
+      },
+      onExitToSandbox: () => this.enterSandbox(),
+      onTriggerSonar: () => this.emitSonarPing(this.camera.x, this.camera.y),
+      onVictoryRecorded: (puzzleId, stars, ticks, actions) => {
+        this.trialProgress = recordTrialVictory(this.trialProgress, puzzleId, stars, ticks, actions);
+        this.puzzleHud.setProgress(this.trialProgress);
+        this.syncModeSwitchUI();
+      },
+    });
 
     mount.innerHTML = '';
     mount.className = 'pelagos-root';
@@ -273,13 +312,21 @@ export class PelagosApp {
     });
 
     this.buildChrome(mount);
-    mount.append(this.inspector.root, this.observatory.root, this.genomeLab.root);
+    mount.append(
+      this.puzzleHud.hudEl,
+      this.inspector.root,
+      this.observatory.root,
+      this.genomeLab.root,
+      this.puzzleHud.resultBackdropEl,
+      this.puzzleHud.atlasBackdropEl
+    );
 
     this.bindStageEvents();
     this.bindKeyboard();
     this.handleResize();
     window.addEventListener('resize', () => this.handleResize());
 
+    this.syncModeSwitchUI();
     this.syncActiveToolUI();
     this.loop(performance.now());
   }
@@ -297,13 +344,17 @@ export class PelagosApp {
       <div class="brand-lockup">
         <span class="brand-name">Pelagos</span>
       </div>
-      <div class="hairline-v"></div>
+      <div class="segmented-bar mode-switch" role="group" aria-label="Play mode">
+        <button class="seg-btn active" data-playmode="sandbox">Sandbox</button>
+        <button class="seg-btn" data-playmode="trials">Trials</button>
+      </div>
       <select id="scenario-select" name="scenario" class="scenario-select" aria-label="Select wet-lab experiment">
         ${SCENARIOS.map((s) => `<option value="${s.id}">${s.name}</option>`).join('')}
       </select>
-      <button class="subtle-btn" data-act="reset-scen" title="Restart scenario (R)">Restart</button>
+      <button class="trial-picker-btn hidden" data-act="open-atlas" title="Open Field Trials Atlas">Trial 1 ▾</button>
+      <button class="subtle-btn" data-act="reset-scen" title="Restart scenario or trial (R)">Restart</button>
       <button class="subtle-btn" data-act="trails" title="Toggle swimming motion ribbons (T)">Trails</button>
-      <button class="subtle-btn" data-act="plate" title="Download specimen plate PNG (P)">Plate</button>
+      <button class="subtle-btn top-secondary" data-act="plate" title="Download specimen plate PNG (P)">Plate</button>
       ${clipBtnHtml}
       <button class="subtle-btn guide-btn" data-act="guide" title="Field guide and keyboard shortcuts (?)" aria-label="Field guide and shortcuts">?</button>
     `;
@@ -390,6 +441,9 @@ export class PelagosApp {
     mount.append(topBar, topNotices, this.guideBackdropEl, bottomDock);
 
     this.scenarioSelect = topBar.querySelector('.scenario-select')!;
+    this.trialPickerBtn = topBar.querySelector('[data-act="open-atlas"]')!;
+    this.modeSandboxBtn = topBar.querySelector('[data-playmode="sandbox"]')!;
+    this.modeTrialsBtn = topBar.querySelector('[data-playmode="trials"]')!;
     this.censusEl = topBar.querySelector('[data-ref="census"]')!;
     this.trailsBtn = topBar.querySelector('[data-act="trails"]')!;
     this.clipBtn = topBar.querySelector('[data-act="clip"]');
@@ -400,11 +454,21 @@ export class PelagosApp {
     this.audioScopeCanvas = dockRow.querySelector('.audio-scope')!;
     this.obsBtn = dockRow.querySelector('[data-act="observatory"]')!;
 
+    this.modeSandboxBtn.addEventListener('click', () => this.enterSandbox());
+    this.modeTrialsBtn.addEventListener('click', () => this.enterTrials());
+    this.trialPickerBtn.addEventListener('click', (e) => {
+      this.puzzleHud.openAtlas(e.currentTarget as HTMLElement);
+    });
+
     this.scenarioSelect.addEventListener('change', () => {
       this.loadScenario(this.scenarioSelect.value);
     });
     topBar.querySelector('[data-act="reset-scen"]')!.addEventListener('click', () => {
-      this.loadScenario(this.sim.getFrame().scenarioId);
+      if (this.playMode === 'trials') {
+        this.startPuzzle(this.activePuzzleId);
+      } else {
+        this.loadScenario(this.sim.getFrame().scenarioId);
+      }
     });
     this.trailsBtn.addEventListener('click', () => this.toggleTrails());
     topBar.querySelector('[data-act="plate"]')!.addEventListener('click', () => this.handleCapturePlate());
@@ -418,8 +482,11 @@ export class PelagosApp {
     });
 
     dockRow.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
+      const tool = btn.dataset.tool as ToolId;
+      this.toolButtons.set(tool, btn);
       btn.addEventListener('click', () => {
-        this.setTool(btn.dataset.tool as ToolId);
+        if (btn.disabled) return;
+        this.setTool(tool);
       });
     });
 
@@ -432,7 +499,7 @@ export class PelagosApp {
     });
 
     this.jumpBtn.addEventListener('click', () => {
-      if (this.sim.isJumping()) return;
+      if (this.jumpBtn.disabled || this.sim.isJumping()) return;
       this.sim.startJump(500);
       this.jumpBtn.classList.add('active');
       this.jumpBtn.textContent = 'Evolving…';
@@ -459,8 +526,136 @@ export class PelagosApp {
   }
 
   private emitSonarPing(wx: number, wy: number): void {
+    const puzzle = this.sim.getFrame().puzzle;
+    if (puzzle && !puzzle.allowSonar) {
+      this.showToast('Active sonar is locked in this trial');
+      return;
+    }
     this.sim.sonarPing(wx, wy);
     this.showToast('Emitted active sonar ping');
+  }
+
+  private enterSandbox(): void {
+    if (this.playMode === 'sandbox') return;
+    this.playMode = 'sandbox';
+    this.inspector.setTrialMode(false);
+    this.lastPuzzleDockSig = '';
+    this.puzzleHud.update(null);
+    this.loadScenario(this.lastSandboxScenarioId);
+    this.syncModeSwitchUI();
+    this.syncPuzzleDockState(null);
+  }
+
+  private enterTrials(): void {
+    if (this.playMode === 'trials') {
+      this.puzzleHud.openAtlas(this.modeTrialsBtn);
+      return;
+    }
+    // Start at the first unsolved trial (or Trial 1 if all solved)
+    const firstUnsolved = PUZZLES.find((p) => !this.trialProgress[p.id]?.stars);
+    this.startPuzzle(firstUnsolved?.id ?? PUZZLES[0].id);
+  }
+
+  private startPuzzle(puzzleId: string): void {
+    const puzzle = getPuzzleById(puzzleId);
+    this.playMode = 'trials';
+    this.activePuzzleId = puzzle.id;
+    this.lastPuzzleDockSig = '';
+
+    this.paused = false;
+    this.pauseBtn.textContent = 'Pause';
+    this.pauseBtn.classList.remove('active');
+    this.setSpeed(1);
+
+    this.selectedCreatureId = null;
+    this.followSelected = false;
+    this.inspector.clearPreserved();
+    this.inspector.setFollowState(false);
+    this.highlightSpeciesId = null;
+    this.lastBulletinTick = -1;
+    this.bulletinEl.classList.add('hidden');
+    this.jumpBtn.classList.remove('active');
+    this.jumpBtn.textContent = '+500 ticks';
+    this.camera.resetView();
+
+    // Auto-select the trial's recommended imaging mode and primary interactive tool
+    this.setOpticalMode(puzzle.recommendedMode);
+    const primaryTool = puzzle.allowedTools.find((t) => t !== 'observe') ?? 'observe';
+    this.activeTool = primaryTool;
+    this.rockEraseMode = puzzle.id === 'breach-barrier' || puzzle.id === 'nutrient-siphon';
+    if (puzzle.defaultSpawnArchetype) {
+      this.spawnArchetype = puzzle.defaultSpawnArchetype;
+    }
+    this.jetDragStart = null;
+
+    const runId = this.sim.loadPuzzle(puzzle.id);
+    this.inspector.setTrialMode(true);
+    this.puzzleHud.resetForNewTrial(runId);
+    this.syncModeSwitchUI();
+    this.syncActiveToolUI();
+  }
+
+  private syncModeSwitchUI(): void {
+    const inTrials = this.playMode === 'trials';
+    this.modeSandboxBtn.classList.toggle('active', !inTrials);
+    this.modeTrialsBtn.classList.toggle('active', inTrials);
+    const solved = getSolvedCount(
+      this.trialProgress,
+      PUZZLES.map((p) => p.id)
+    );
+    this.modeTrialsBtn.textContent = solved > 0 ? `Trials ${solved}/${PUZZLES.length}` : 'Trials';
+
+    this.scenarioSelect.classList.toggle('hidden', inTrials);
+    this.trialPickerBtn.classList.toggle('hidden', !inTrials);
+    if (inTrials) {
+      const idx = getPuzzleIndex(this.activePuzzleId);
+      const p = getPuzzleById(this.activePuzzleId);
+      this.trialPickerBtn.innerHTML = `<span class="picker-label">Trial ${idx + 1}: ${p.title}</span><span class="picker-caret" aria-hidden="true">▾</span>`;
+    }
+  }
+
+  private syncPuzzleDockState(puzzle: PuzzleStatePacket | null): void {
+    const labels: Record<ToolId, string> = {
+      observe: 'Inspect',
+      stir: 'Stir',
+      feed: 'Feed',
+      rock: 'Reef',
+      vent: 'Vent',
+      jet: 'Jet',
+      mutagen: 'Mutagen',
+      spawn: 'Spawn',
+    };
+    const sig = puzzle
+      ? `${puzzle.puzzleId}:${puzzle.allowFastJump}:${puzzle.allowedTools.join(',')}:${JSON.stringify(puzzle.toolCharges)}`
+      : 'sandbox';
+    if (sig === this.lastPuzzleDockSig) return;
+    this.lastPuzzleDockSig = sig;
+
+    this.toolButtons.forEach((btn, tool) => {
+      if (!puzzle) {
+        btn.disabled = false;
+        btn.classList.remove('locked');
+        btn.textContent = labels[tool];
+        return;
+      }
+      const allowed = puzzle.allowedTools.includes(tool);
+      btn.disabled = !allowed;
+      btn.classList.toggle('locked', !allowed);
+      const charge = puzzle.toolCharges[tool];
+      if (allowed && charge !== undefined && charge >= 0) {
+        btn.innerHTML = `${labels[tool]} <span class="charge-pip ${charge === 0 ? 'empty' : ''}">${charge}</span>`;
+      } else {
+        btn.textContent = labels[tool];
+      }
+    });
+
+    this.jumpBtn.disabled = puzzle ? !puzzle.allowFastJump : false;
+    this.jumpBtn.classList.toggle('locked', puzzle ? !puzzle.allowFastJump : false);
+
+    if (puzzle && !puzzle.allowedTools.includes(this.activeTool)) {
+      this.activeTool = puzzle.allowedTools.find((t) => t !== 'observe') ?? 'observe';
+      this.syncActiveToolUI();
+    }
   }
 
   private toggleTrails(): void {
@@ -526,6 +721,11 @@ export class PelagosApp {
   }
 
   private setTool(tool: ToolId): void {
+    const puzzle = this.sim.getFrame().puzzle;
+    if (puzzle && !puzzle.allowedTools.includes(tool)) {
+      this.showToast('Tool is locked in this trial');
+      return;
+    }
     this.activeTool = tool;
     this.jetDragStart = null;
     this.syncActiveToolUI();
@@ -536,19 +736,33 @@ export class PelagosApp {
       btn.classList.toggle('active', btn.dataset.tool === this.activeTool);
     });
 
+    const inTrials = this.playMode === 'trials';
+    const activePuzzle = inTrials ? getPuzzleById(this.activePuzzleId) : null;
+
     if (this.activeTool === 'rock') {
       this.toolSubbarEl.classList.remove('hidden');
-      const tplButtons = REEF_TEMPLATES.map(
-        (t) =>
-          `<button class="sub-pill" data-reef-tpl="${t.id}" title="${t.description}">${t.label}</button>`
-      ).join('');
-      this.toolSubbarEl.innerHTML = `
-        <button class="sub-pill ${!this.rockEraseMode ? 'active' : ''}" data-rock="paint">Build reef</button>
-        <button class="sub-pill ${this.rockEraseMode ? 'active' : ''}" data-rock="erase">Carve</button>
-        <span class="subbar-sep"></span>
-        <span class="subbar-hint">Stamp:</span>
-        ${tplButtons}
-      `;
+      if (inTrials) {
+        const sonarPill = activePuzzle?.allowSonar
+          ? `<span class="subbar-sep"></span><button class="sub-pill accent-pill" data-act="sub-sonar">Ping sonar (E)</button>`
+          : '';
+        this.toolSubbarEl.innerHTML = `
+          <button class="sub-pill ${!this.rockEraseMode ? 'active' : ''}" data-rock="paint">Build reef</button>
+          <button class="sub-pill ${this.rockEraseMode ? 'active' : ''}" data-rock="erase">Carve</button>
+          ${sonarPill}
+        `;
+      } else {
+        const tplButtons = REEF_TEMPLATES.map(
+          (t) =>
+            `<button class="sub-pill" data-reef-tpl="${t.id}" title="${t.description}">${t.label}</button>`
+        ).join('');
+        this.toolSubbarEl.innerHTML = `
+          <button class="sub-pill ${!this.rockEraseMode ? 'active' : ''}" data-rock="paint">Build reef</button>
+          <button class="sub-pill ${this.rockEraseMode ? 'active' : ''}" data-rock="erase">Carve</button>
+          <span class="subbar-sep"></span>
+          <span class="subbar-hint">Stamp:</span>
+          ${tplButtons}
+        `;
+      }
       this.toolSubbarEl.querySelectorAll<HTMLButtonElement>('[data-rock]').forEach((b) => {
         b.addEventListener('click', () => {
           this.rockEraseMode = b.dataset.rock === 'erase';
@@ -561,6 +775,9 @@ export class PelagosApp {
           this.sim.applyReefTemplate(id);
         });
       });
+      this.toolSubbarEl.querySelector('[data-act="sub-sonar"]')?.addEventListener('click', () => {
+        this.emitSonarPing(this.camera.x, this.camera.y);
+      });
     } else if (this.activeTool === 'spawn') {
       this.toolSubbarEl.classList.remove('hidden');
       const opts: Array<{ id: ArchetypeId; label: string }> = [
@@ -570,6 +787,7 @@ export class PelagosApp {
         { id: 'thermophile', label: 'Thermophile' },
         { id: 'predator', label: 'Predator' },
       ];
+      const sculptBtn = inTrials ? '' : `<button class="sub-pill accent-pill" data-act="open-sculpt">Sculpt custom</button>`;
       this.toolSubbarEl.innerHTML = `
         ${opts
           .map(
@@ -577,7 +795,7 @@ export class PelagosApp {
               `<button class="sub-pill ${this.spawnArchetype === o.id ? 'active' : ''}" data-arch="${o.id}">${o.label}</button>`
           )
           .join('')}
-        <button class="sub-pill accent-pill" data-act="open-sculpt">Sculpt custom</button>
+        ${sculptBtn}
       `;
       this.toolSubbarEl.querySelectorAll<HTMLButtonElement>('[data-arch]').forEach((b) => {
         b.addEventListener('click', () => {
@@ -638,6 +856,11 @@ export class PelagosApp {
 
   private loadScenario(id: string): void {
     const scenario = getScenarioById(id);
+    this.playMode = 'sandbox';
+    this.inspector.setTrialMode(false);
+    this.lastSandboxScenarioId = scenario.id;
+    this.lastPuzzleDockSig = '';
+    this.puzzleHud.update(null);
     this.sim.loadScenario(scenario.id);
     this.scenarioSelect.value = scenario.id;
     this.selectedCreatureId = null;
@@ -651,6 +874,9 @@ export class PelagosApp {
     this.jumpBtn.textContent = '+500 ticks';
     this.camera.resetView();
     this.observatory.markLabDirty();
+    this.syncModeSwitchUI();
+    this.syncPuzzleDockState(null);
+    this.syncActiveToolUI();
   }
 
   private collectGenome(genome: Genome, spName: string, generation: number): void {
@@ -849,9 +1075,19 @@ export class PelagosApp {
           this.followSelected = false;
           this.inspector.setFollowState(false);
         }
+      } else if (this.activeTool === 'stir') {
+        if (this.playMode === 'trials') {
+          this.sim.notifyPuzzleStroke('stir');
+        }
       } else if (this.activeTool === 'feed') {
-        this.sim.feed(w.x, w.y, 0.95, 64, 7, 36, 12);
+        const puzzle = this.sim.getFrame().puzzle;
+        const charge = puzzle?.toolCharges.feed;
+        this.feedStrokeAllowed = !puzzle || charge === undefined || charge !== 0;
+        this.sim.feed(w.x, w.y, 0.95, 64, 7, 36, 12, true);
       } else if (this.activeTool === 'rock') {
+        if (this.playMode === 'trials') {
+          this.sim.notifyPuzzleStroke('rock');
+        }
         const erase = e.button === 2 || this.rockEraseMode;
         this.sim.drawRockLine(w.x, w.y, w.x, w.y, 28, !erase);
       } else if (this.activeTool === 'vent') {
@@ -915,8 +1151,9 @@ export class PelagosApp {
           this.audio.notifyStir(dist * 12);
         }
       } else if (this.activeTool === 'feed') {
+        if (!this.feedStrokeAllowed) return;
         const moved = Math.hypot(w.x - this.lastWorldX, w.y - this.lastWorldY);
-        this.sim.feed(w.x, w.y, 0.34, 58, moved > 14 ? 2 : 0, 24, 10);
+        this.sim.feed(w.x, w.y, 0.34, 58, moved > 14 ? 2 : 0, 24, 10, false);
       } else if (this.activeTool === 'rock') {
         const erase = (e.buttons & 2) !== 0 || this.rockEraseMode;
         this.sim.drawRockLine(this.lastWorldX, this.lastWorldY, w.x, w.y, 28, !erase);
@@ -1064,12 +1301,19 @@ export class PelagosApp {
         this.followSelected = !this.followSelected;
         this.inspector.setFollowState(this.followSelected);
       } else if (key === 'r') {
-        this.loadScenario(this.sim.getFrame().scenarioId);
+        if (this.playMode === 'trials') {
+          this.startPuzzle(this.activePuzzleId);
+        } else {
+          this.loadScenario(this.sim.getFrame().scenarioId);
+        }
       } else if (key === '0') {
         this.followSelected = false;
         this.inspector.setFollowState(false);
         this.camera.resetView();
       } else if (key === 'escape') {
+        if (this.puzzleHud.closeModals()) {
+          return;
+        }
         if (this.guideOpen) {
           this.toggleFieldGuide(false);
           return;
@@ -1143,8 +1387,10 @@ export class PelagosApp {
     this.sim.recordFrameDelta(rawDt);
 
     // Compute simulation steps for this frame and dispatch to Web Worker (or fallback)
+    // Pause trial clock automatically while Field Atlas / Result / Guide modal is open
+    const modalPaused = this.puzzleHud.isAnyModalOpen() || this.guideOpen;
     let steps = 0;
-    if (!this.paused && !this.sim.isJumping()) {
+    if (!this.paused && !modalPaused && !this.sim.isJumping()) {
       this.simAccumulator += rawDt * this.simSpeed;
       const stepDt = 1 / 30;
       const maxSteps = Math.max(2, this.simSpeed * 2);
@@ -1180,7 +1426,12 @@ export class PelagosApp {
     }
 
     // Continuous keyboard stage panning (WASD / Arrow keys)
-    if (this.navKeys.size > 0 && !this.guideOpen && !this.genomeLab.getOpen()) {
+    if (
+      this.navKeys.size > 0 &&
+      !this.guideOpen &&
+      !this.genomeLab.getOpen() &&
+      !this.puzzleHud.isAnyModalOpen()
+    ) {
       let kx = 0;
       let ky = 0;
       if (this.navKeys.has('arrowleft') || this.navKeys.has('a')) kx += 1;
@@ -1253,7 +1504,12 @@ export class PelagosApp {
     this.drawAudioScope();
 
     const bul = frame.latestBulletin;
-    if (bul && bul.tick !== this.lastBulletinTick && !this.sim.isJumping()) {
+    if (
+      this.playMode === 'sandbox' &&
+      bul &&
+      bul.tick !== this.lastBulletinTick &&
+      !this.sim.isJumping()
+    ) {
       this.lastBulletinTick = bul.tick;
       this.showBulletin(bul.title, bul.detail, bul.speciesId);
     }
@@ -1264,6 +1520,9 @@ export class PelagosApp {
 
     if (this.frameCounter % 3 === 0) {
       this.inspector.update(frame.inspectedSpeciesName, inspected, nowMs / 1000);
+      this.puzzleHud.setInspectorOpen(!this.inspector.root.classList.contains('hidden'));
+      this.puzzleHud.update(frame.puzzle);
+      this.syncPuzzleDockState(frame.puzzle);
     }
     if (this.frameCounter % 8 === 0) {
       this.censusEl.innerHTML = `<span class="num">${frame.creatureCount}</span> organisms &nbsp; <span class="num">${frame.livingSpeciesCount}</span> species &nbsp; Gen <span class="num">${frame.maxGeneration}</span>`;

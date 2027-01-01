@@ -20,6 +20,7 @@ import {
   FoodWebEdge,
   Genome,
   HydrothermalVent,
+  PuzzleStatePacket,
   ReefTemplateId,
   SimEvent,
   TRAIL_CAPACITY,
@@ -137,6 +138,7 @@ export interface RenderFramePacket {
   inspectedCreature: Creature | null;
   inspectedSpeciesName: string;
   latestBulletin: EcologicalBulletin | null;
+  puzzle: PuzzleStatePacket | null;
   observatory: ObservatoryPacket | null;
   jumpingRemaining: number;
   toastMessage?: string;
@@ -431,6 +433,7 @@ export function packWorldFrame(
       ? world.taxonomy.getSpeciesName(inspectedCreature.speciesId)
       : '',
     latestBulletin: world.latestBulletin ? { ...world.latestBulletin } : null,
+    puzzle: world.puzzlePacket,
     observatory: options.includeObservatory ? packObservatoryPacket(world) : null,
     jumpingRemaining: options.jumpingRemaining,
     toastMessage: options.toastMessage,
@@ -441,9 +444,21 @@ export function packWorldFrame(
 /** Worker protocol command messages sent from Main Thread -> Simulation Worker. */
 export type SimCommand =
   | { type: 'loadScenario'; scenarioId: string }
+  | { type: 'loadPuzzle'; puzzleId: string; runId: number }
+  | { type: 'puzzleStrokeStart'; tool: 'rock' | 'stir' }
   | { type: 'setConfig'; patch: Partial<WorldConfig> }
   | { type: 'stir'; x: number; y: number; vx: number; vy: number; radius: number }
-  | { type: 'feed'; x: number; y: number; amount: number; radius: number; detritusCount: number; spread: number; energy: number }
+  | {
+      type: 'feed';
+      x: number;
+      y: number;
+      amount: number;
+      radius: number;
+      detritusCount: number;
+      spread: number;
+      energy: number;
+      consumeCharge?: boolean;
+    }
   | { type: 'rockLine'; x0: number; y0: number; x1: number; y1: number; radius: number; solid: boolean }
   | { type: 'ventToggle'; x: number; y: number }
   | { type: 'jetAdd'; x: number; y: number; angle: number; strength: number; radius: number }

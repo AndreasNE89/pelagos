@@ -320,11 +320,24 @@ export class HydrophoneAudio {
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
-      const floor = ev.type === 'speciation' || ev.type === 'ecology' ? 0.35 : 0;
+      const floor =
+        ev.type === 'speciation' ||
+        ev.type === 'ecology' ||
+        ev.type === 'objective' ||
+        ev.type === 'puzzle-win' ||
+        ev.type === 'puzzle-fail'
+          ? 0.72
+          : 0;
       const spatial = computeSpatialAudio(ev.x, ev.y, viewport, floor);
       if (spatial.gain < 0.09) continue;
 
-      if (ev.type === 'speciation') {
+      if (ev.type === 'puzzle-win') {
+        this.playPuzzleWinChord();
+      } else if (ev.type === 'puzzle-fail') {
+        this.playPuzzleFailCadence();
+      } else if (ev.type === 'objective') {
+        this.playObjectiveLock();
+      } else if (ev.type === 'speciation') {
         this.playSpeciationChord(ev.hue, spatial.pan, spatial.gain);
       } else if (ev.type === 'ecology' && now - this.lastEcologyTime > 2.4) {
         this.playEcologySwell(ev.hue, spatial.gain);
@@ -474,6 +487,79 @@ export class HydrophoneAudio {
       this.routeWetDry(g, pan);
       osc.start(start);
       osc.stop(start + 0.9);
+    }
+  }
+
+  private playObjectiveLock(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const notes = [587.33, 880.0]; // D5 -> A5 luminous fifth confirmation
+    for (let i = 0; i < notes.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = notes[i];
+
+      const g = this.ctx.createGain();
+      const start = now + i * 0.065;
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(0.068, start + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 0.75);
+
+      osc.connect(g);
+      this.routeWetDry(g, i === 0 ? -0.18 : 0.18);
+      osc.start(start);
+      osc.stop(start + 0.8);
+    }
+  }
+
+  private playPuzzleWinChord(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Ascending D major-9th pelagic fanfare routed into 4-tap abyssal shimmer reverb
+    const notes = [293.66, 369.99, 440.0, 587.33, 659.25];
+    const pans = [-0.45, -0.2, 0, 0.22, 0.45];
+    for (let i = 0; i < notes.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = i < 2 ? 'triangle' : 'sine';
+      osc.frequency.value = notes[i];
+
+      const flt = this.ctx.createBiquadFilter();
+      flt.type = 'lowpass';
+      flt.frequency.value = 1650;
+
+      const g = this.ctx.createGain();
+      const start = now + i * 0.075;
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(0.072, start + 0.045);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 1.85);
+
+      osc.connect(flt);
+      flt.connect(g);
+      this.routeWetDry(g, pans[i]);
+      osc.start(start);
+      osc.stop(start + 1.95);
+    }
+  }
+
+  private playPuzzleFailCadence(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const notes = [261.63, 220.0, 174.61];
+    for (let i = 0; i < notes.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = notes[i];
+
+      const g = this.ctx.createGain();
+      const start = now + i * 0.14;
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(0.052, start + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 0.62);
+
+      osc.connect(g);
+      this.routeWetDry(g, 0);
+      osc.start(start);
+      osc.stop(start + 0.68);
     }
   }
 

@@ -50,11 +50,13 @@ export class SpecimenInspector {
   private collectBtn: HTMLButtonElement;
   private cloneBtn: HTMLButtonElement;
   private mutateBtn: HTMLButtonElement;
+  private sculptBtn: HTMLButtonElement;
 
   private currentCreature: Creature | null = null;
   private preserved: PreservedSpecimen | null = null;
   private lastRenderedGenome: Genome | null = null;
   private isFollowing = false;
+  private inTrialMode = false;
 
   // Reusable zero buffers for perished specimen connectome (avoids per-frame allocation)
   private readonly zeroInputs = new Float32Array(BRAIN_INPUTS);
@@ -141,6 +143,7 @@ export class SpecimenInspector {
     this.collectBtn = this.root.querySelector('[data-act="collect"]')!;
     this.cloneBtn = this.root.querySelector('[data-act="clone"]')!;
     this.mutateBtn = this.root.querySelector('[data-act="mutate"]')!;
+    this.sculptBtn = this.root.querySelector('[data-act="sculpt"]')!;
 
     this.root.querySelector('[data-act="close"]')!.addEventListener('click', () => {
       this.preserved = null;
@@ -166,11 +169,18 @@ export class SpecimenInspector {
     this.mutateBtn.addEventListener('click', () => {
       if (this.currentCreature) callbacks.onMutate(this.currentCreature);
     });
-    this.root.querySelector('[data-act="sculpt"]')!.addEventListener('click', () => {
-      if (this.preserved) {
+    this.sculptBtn.addEventListener('click', () => {
+      if (this.preserved && !this.inTrialMode) {
         callbacks.onOpenSculptor(this.preserved.genome, this.preserved.speciesName);
       }
     });
+  }
+
+  setTrialMode(inTrial: boolean): void {
+    this.inTrialMode = inTrial;
+    this.cloneBtn.disabled = inTrial;
+    this.mutateBtn.disabled = inTrial || !this.currentCreature;
+    this.sculptBtn.disabled = inTrial;
   }
 
   clearPreserved(): void {
@@ -207,7 +217,9 @@ export class SpecimenInspector {
       };
       this.perishedBannerEl.classList.add('hidden');
       this.followBtn.disabled = false;
-      this.mutateBtn.disabled = false;
+      this.cloneBtn.disabled = this.inTrialMode;
+      this.mutateBtn.disabled = this.inTrialMode;
+      this.sculptBtn.disabled = this.inTrialMode;
       this.cloneBtn.textContent = 'Clone';
 
       const g = creature.genome;
@@ -250,7 +262,9 @@ export class SpecimenInspector {
       this.behaviorEl.classList.add('hidden');
       this.perishedBannerEl.classList.remove('hidden');
       this.followBtn.disabled = true;
+      this.cloneBtn.disabled = this.inTrialMode;
       this.mutateBtn.disabled = true;
+      this.sculptBtn.disabled = this.inTrialMode;
       this.cloneBtn.textContent = 'Revive';
       this.energyFill.style.width = '0%';
       this.energyText.textContent = '0%';

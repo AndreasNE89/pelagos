@@ -303,7 +303,10 @@ export interface SimEvent {
     | 'courtship'
     | 'symbiosis'
     | 'acoustic'
-    | 'ecology';
+    | 'ecology'
+    | 'objective'
+    | 'puzzle-win'
+    | 'puzzle-fail';
   x: number;
   y: number;
   hue: number;
@@ -359,6 +362,54 @@ export interface SimPerfStats {
   simMsPerTick: number;
   mode: 'worker' | 'main';
   pendingFrames: number;
+}
+
+export type PuzzleZoneKind = 'sanctuary' | 'thermal' | 'nutrient' | 'acoustic' | 'hazard';
+
+export interface PuzzleZone {
+  id: string;
+  label: string;
+  kind: PuzzleZoneKind;
+  x: number;
+  y: number;
+  radius: number;
+  readout?: string;
+  progress?: number;
+}
+
+export interface PuzzleObjectiveView {
+  id: string;
+  label: string;
+  progress: number;
+  progressLabel: string;
+  satisfied: boolean;
+}
+
+export type PuzzleStatus = 'playing' | 'won' | 'failed';
+
+export interface PuzzleStatePacket {
+  puzzleId: string;
+  runId: number;
+  index: number;
+  totalPuzzles: number;
+  title: string;
+  subtitle: string;
+  hint: string;
+  status: PuzzleStatus;
+  failReason: string | null;
+  tick: number;
+  timeLimitTicks: number;
+  parTicks: number;
+  parActions: number;
+  actionsUsed: number;
+  starsEarned: number;
+  allowedTools: ToolId[];
+  allowSonar: boolean;
+  allowFastJump: boolean;
+  toolCharges: Partial<Record<ToolId, number>>;
+  objectives: PuzzleObjectiveView[];
+  zones: PuzzleZone[];
+  recommendedMode: OpticalMode;
 }
 
 export interface SavedSpecimen {

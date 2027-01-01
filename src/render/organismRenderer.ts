@@ -19,6 +19,7 @@ import {
   Creature,
   Genome,
   OpticalMode,
+  PuzzleZone,
   ToolId,
   WORLD_HEIGHT,
   WORLD_WIDTH,
@@ -172,6 +173,11 @@ export class OrganismRenderer {
 
     // 1. Suspended flow-advected marine snow & hydrodynamic tracer motes
     this.stepAndDrawMotes(ctx, frame, overlay.mode, dt);
+
+    // 1a. Active Field Trial optical target zones (rendered subtly beneath organisms)
+    if (frame.puzzle && frame.puzzle.zones.length > 0) {
+      this.drawPuzzleZones(ctx, frame.puzzle.zones, frame.simTime, camera);
+    }
 
     // 1b. Tactile drifting organic detritus / phytoplankton food particles
     this.drawDetritus(ctx, frame, visMinX, visMaxX, visMinY, visMaxY);
@@ -361,6 +367,99 @@ export class OrganismRenderer {
         ctx.beginPath();
         ctx.arc(m.x, m.y, m.size * 0.68, 0, Math.PI * 2);
         ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawPuzzleZones(
+    ctx: CanvasRenderingContext2D,
+    zones: readonly PuzzleZone[],
+    simTime: number,
+    camera: Camera
+  ): void {
+    const invZ = 1 / camera.zoom;
+    ctx.save();
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      const prog = Math.max(0, Math.min(1, z.progress ?? 0));
+      const isComplete = prog >= 0.999;
+
+      let r = 88;
+      let g = 201;
+      let b = 185;
+      if (z.kind === 'thermal') {
+        r = 232;
+        g = 162;
+        b = 76;
+      } else if (z.kind === 'acoustic') {
+        r = 188;
+        g = 224;
+        b = 232;
+      } else if (z.kind === 'hazard') {
+        r = 223;
+        g = 108;
+        b = 92;
+      }
+
+      const pulse = 0.88 + 0.12 * Math.sin(simTime * (z.kind === 'hazard' ? 5.2 : 2.1) + i);
+
+      // Subtle translucent aperture wash
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${((isComplete ? 0.095 : 0.05) * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(z.x, z.y, z.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rotating dashed measurement ring
+      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${(isComplete ? 0.72 : 0.42).toFixed(3)})`;
+      ctx.lineWidth = 1.45 * invZ;
+      ctx.setLineDash([8 * invZ, 6 * invZ]);
+      ctx.lineDashOffset = -simTime * 14 * invZ;
+      ctx.beginPath();
+      ctx.arc(z.x, z.y, z.radius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Live clockwise progress arc around the optical aperture rim
+      ctx.setLineDash([]);
+      ctx.lineDashOffset = 0;
+      if (prog > 0.008) {
+        ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${(isComplete ? 0.96 : 0.82).toFixed(3)})`;
+        ctx.lineWidth = (isComplete ? 3.0 : 2.4) * invZ;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(z.x, z.y, z.radius, -Math.PI * 0.5, -Math.PI * 0.5 + prog * Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Four crisp brass-ivory microscope reticle ticks at N/E/S/W
+      const tick = 7 * invZ;
+      ctx.strokeStyle = `rgba(233, 229, 218, ${(isComplete ? 0.72 : 0.42).toFixed(3)})`;
+      ctx.lineWidth = 1.2 * invZ;
+      ctx.beginPath();
+      ctx.moveTo(z.x, z.y - z.radius - tick * 0.5);
+      ctx.lineTo(z.x, z.y - z.radius + tick * 0.5);
+      ctx.moveTo(z.x, z.y + z.radius - tick * 0.5);
+      ctx.lineTo(z.x, z.y + z.radius + tick * 0.5);
+      ctx.moveTo(z.x - z.radius - tick * 0.5, z.y);
+      ctx.lineTo(z.x - z.radius + tick * 0.5, z.y);
+      ctx.moveTo(z.x + z.radius - tick * 0.5, z.y);
+      ctx.lineTo(z.x + z.radius + tick * 0.5, z.y);
+      ctx.stroke();
+
+      // Italic serif zone label + live tabular readout anchored neatly to top rim
+      const labelY = z.y - z.radius - 10 * invZ;
+      const clampedLabelY = Math.max(82, labelY);
+      ctx.font = `italic 500 ${Math.max(11, 13 * invZ)}px "Iowan Old Style", Georgia, serif`;
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.94)`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(z.label, z.x, clampedLabelY);
+
+      if (z.readout) {
+        ctx.font = `600 ${Math.max(10, 11.5 * invZ)}px "SF Mono", ui-monospace, Menlo, monospace`;
+        ctx.fillStyle = 'rgba(233, 229, 218, 0.9)';
+        ctx.textBaseline = 'top';
+        ctx.fillText(z.readout, z.x, z.y - z.radius + 10 * invZ);
       }
     }
     ctx.restore();

@@ -1,6 +1,6 @@
 import { PelagosWorld } from './world';
 import { getScenarioById } from './scenarios';
-import { createArchetypeGenome } from './genome';
+import { executeWorldCommand } from './commandRunner';
 import {
   CREATURE_STRIDE,
   FrameBuffers,
@@ -19,8 +19,6 @@ import {
   ReefTemplateId,
   SimEvent,
   SimPerfStats,
-  WORLD_HEIGHT,
-  WORLD_WIDTH,
   WorldConfig,
   WorldSnapshotV1,
 } from './types';
@@ -51,6 +49,7 @@ export class SimClient {
   private workerBusy = false;
   private forceObservatoryNext = false;
   private nextRequestId = 1;
+  private expectedPuzzleRunId = 0;
   private pendingExports = new Map<number, (snap: WorldSnapshotV1) => void>();
   private lastJumpingRemaining = 0;
 
@@ -61,7 +60,6 @@ export class SimClient {
   constructor(initialScenarioId: string, callbacks: SimClientCallbacks) {
     this.callbacks = callbacks;
 
-    // Seed an immediate first-paint synchronous frame so frame 0 renders with zero blank flash!
     const bootstrapWorld = new PelagosWorld();
     bootstrapWorld.loadScenario(getScenarioById(initialScenarioId));
     const initBufs = createFrameBuffers();
@@ -74,7 +72,6 @@ export class SimClient {
     });
     this.latestObservatory = this.latestFrame.observatory ?? packObservatoryPacket(bootstrapWorld);
 
-    // Attempt dedicated Web Worker offload; fall back cleanly to synchronous world on error
     if (typeof Worker !== 'undefined') {
       try {
         const w = new Worker(new URL('./simWorker.ts', import.meta.url), { type: 'module' });
@@ -130,6 +127,15 @@ export class SimClient {
 
     if (msg.type === 'frame') {
       const prevBuffers = this.latestFrame.buffers;
+      // Drop stale puzzle status from in-flight frames that predate a newer loadPuzzle/loadScenario call
+      if (
+        (this.expectedPuzzleRunId === 0 && msg.frame.puzzle !== null) ||
+        (this.expectedPuzzleRunId > 0 &&
+          msg.frame.puzzle !== null &&
+          msg.frame.puzzle.runId !== this.expectedPuzzleRunId)
+      ) {
+        msg.frame.puzzle = null;
+      }
       this.latestFrame = msg.frame;
       this.workerBusy = false;
       this.smoothedSimMs = msg.frame.simMsPerTick;
@@ -153,7 +159,6 @@ export class SimClient {
       }
       this.lastJumpingRemaining = msg.frame.jumpingRemaining;
 
-      // Ping-pong previous frame's typed ArrayBuffers back to Worker zero-copy!
       if (this.worker && prevBuffers !== msg.frame.buffers) {
         this.worker.postMessage(
           { type: 'recycle', buffers: prevBuffers },
@@ -200,7 +205,6 @@ export class SimClient {
     this.forceObservatoryNext = true;
   }
 
-  /** Advance simulation (Worker async with backpressure, or synchronous main-thread fallback). */
   pump(
     steps: number,
     selectedCreatureId: number | null,
@@ -229,7 +233,6 @@ export class SimClient {
       return;
     }
 
-    // Main-thread synchronous fallback
     if (!needTick || !this.fallbackWorld || !this.fallbackBuffers) return;
     const world = this.fallbackWorld;
     const commands = hasCommands ? this.commandQueue.splice(0, this.commandQueue.length) : [];
@@ -238,8 +241,24 @@ export class SimClient {
     let forceObs = this.forceObservatoryNext;
     this.forceObservatoryNext = false;
 
+    const hooks = {
+      onResetJump: () => {
+        this.lastJumpingRemaining = 0;
+      },
+      onStartJump: (ticks: number) => {
+        this.lastJumpingRemaining = ticks;
+      },
+      onExportSnapshot: (requestId: number, snapshot: WorldSnapshotV1) => {
+        const resolve = this.pendingExports.get(requestId);
+        if (resolve) {
+          this.pendingExports.delete(requestId);
+          resolve(snapshot);
+        }
+      },
+    };
+
     for (let i = 0; i < commands.length; i++) {
-      const res = this.applyFallbackCommand(world, commands[i]);
+      const res = executeWorldCommand(world, commands[i], hooks);
       if (res.toast) toastMessage = res.toast;
       if (res.autoSelectId !== undefined) autoSelectCreatureId = res.autoSelectId;
       if (res.forceObs) forceObs = true;
@@ -249,18 +268,30 @@ export class SimClient {
     const t0 = performance.now();
     if (this.lastJumpingRemaining > 0) {
       const chunk = Math.min(20, this.lastJumpingRemaining);
+      const startTick = world.tick;
       world.stepMany(chunk);
-      this.lastJumpingRemaining -= chunk;
-      stepsRan = chunk;
-      world.drainEvents();
+      const actualSteps = world.tick - startTick;
+      this.lastJumpingRemaining =
+        world.puzzleRuntime && world.puzzleRuntime.status !== 'playing'
+          ? 0
+          : Math.max(0, this.lastJumpingRemaining - chunk);
+      stepsRan = Math.max(1, actualSteps);
+      if (!world.activePuzzle) {
+        world.drainEvents();
+      }
       if (this.lastJumpingRemaining <= 0) {
         forceObs = true;
-        toastMessage = `Advanced to generation ${world.maxGeneration}`;
+        if (!world.puzzleRuntime || world.puzzleRuntime.status === 'playing') {
+          toastMessage = `Advanced to generation ${world.maxGeneration}`;
+        }
         this.callbacks.onJumpComplete();
       }
     } else if (steps > 0) {
       for (let s = 0; s < steps; s++) {
         world.step();
+        if (world.puzzleRuntime && world.puzzleRuntime.status !== 'playing') {
+          break;
+        }
       }
       stepsRan = steps;
     }
@@ -293,144 +324,6 @@ export class SimClient {
     }
     if (toastMessage) {
       this.callbacks.onToast(toastMessage);
-    }
-  }
-
-  private applyFallbackCommand(
-    world: PelagosWorld,
-    cmd: SimCommand
-  ): { toast?: string; autoSelectId?: number; forceObs?: boolean } {
-    switch (cmd.type) {
-      case 'loadScenario': {
-        const scen = getScenarioById(cmd.scenarioId);
-        this.lastJumpingRemaining = 0;
-        world.loadScenario(scen);
-        return { toast: `${scen.name} initialized`, forceObs: true };
-      }
-      case 'setConfig':
-        Object.assign(world.config, cmd.patch);
-        return {};
-      case 'stir':
-        world.fluid.addVelocityImpulse(cmd.x, cmd.y, cmd.vx, cmd.vy, cmd.radius);
-        return {};
-      case 'feed':
-        world.fluid.addNutrient(cmd.x, cmd.y, cmd.amount, cmd.radius);
-        if (cmd.detritusCount > 0) {
-          world.spawnDetritusCluster(cmd.x, cmd.y, cmd.detritusCount, cmd.spread, 158, cmd.energy);
-        }
-        return {};
-      case 'rockLine': {
-        const dist = Math.hypot(cmd.x1 - cmd.x0, cmd.y1 - cmd.y0);
-        const steps = Math.max(1, Math.ceil(dist / 10));
-        for (let s = 0; s <= steps; s++) {
-          const t = steps === 0 ? 1 : s / steps;
-          world.fluid.setSolidDisk(
-            cmd.x0 + (cmd.x1 - cmd.x0) * t,
-            cmd.y0 + (cmd.y1 - cmd.y0) * t,
-            cmd.radius,
-            cmd.solid
-          );
-        }
-        return {};
-      }
-      case 'ventToggle':
-        if (world.removeVentNear(cmd.x, cmd.y, 38)) return { toast: 'Removed hydrothermal vent' };
-        world.addVent(cmd.x, cmd.y, 1.25, 54);
-        return { toast: 'Placed hydrothermal vent' };
-      case 'jetAdd':
-        world.addJet(cmd.x, cmd.y, cmd.angle, cmd.strength, cmd.radius);
-        return { toast: 'Placed directional current jet' };
-      case 'jetRemove':
-        return world.removeJetNear(cmd.x, cmd.y, cmd.maxDist)
-          ? { toast: 'Removed current jet' }
-          : {};
-      case 'mutagen': {
-        const n = world.applyMutagenPulse(cmd.x, cmd.y, cmd.radius);
-        return {
-          toast: n > 0 ? `Mutated ${n} organism${n === 1 ? '' : 's'}` : 'UV pulse emitted',
-          forceObs: n > 0,
-        };
-      }
-      case 'sonarPing':
-        world.sonarPing(cmd.x, cmd.y);
-        return {};
-      case 'spawnArchetype': {
-        const g = createArchetypeGenome(cmd.archetype, world.rng);
-        const c = world.spawnGenome(g, cmd.x, cmd.y);
-        return c ? { autoSelectId: c.id, forceObs: true } : { toast: 'Cannot spawn inside solid reef' };
-      }
-      case 'spawnGenome': {
-        let lastId: number | undefined;
-        for (let i = 0; i < cmd.count; i++) {
-          const sx = clamp(cmd.count === 1 ? cmd.x : cmd.x + world.rng.range(-78, 78), 36, WORLD_WIDTH - 36);
-          const sy = clamp(cmd.count === 1 ? cmd.y : cmd.y + world.rng.range(-58, 58), 36, WORLD_HEIGHT - 36);
-          const c = world.spawnGenome(cmd.genome, sx, sy, i === 0 ? cmd.label : undefined);
-          if (c) lastId = c.id;
-        }
-        return lastId !== undefined
-          ? {
-              autoSelectId: lastId,
-              toast: cmd.label
-                ? cmd.count > 1
-                  ? `Released ${cmd.count} × ${cmd.label}`
-                  : `Released ${cmd.label}`
-                : undefined,
-              forceObs: true,
-            }
-          : { toast: 'Move camera over open water to release specimen' };
-      }
-      case 'cloneCreature': {
-        const clone = world.cloneCreature(cmd.id);
-        return clone ? { toast: `Cloned ${world.taxonomy.getSpeciesName(clone.speciesId)}`, forceObs: true } : {};
-      }
-      case 'mutateCreature': {
-        const target = world.getCreatureById(cmd.id);
-        return target && world.mutateCreatureById(cmd.id)
-          ? { toast: `Induced mutation in ${world.taxonomy.getSpeciesName(target.speciesId)}`, forceObs: true }
-          : {};
-      }
-      case 'reviveClade': {
-        const revived = world.reviveClade(cmd.cladeId, cmd.x, cmd.y);
-        return revived
-          ? { autoSelectId: revived.id, toast: `Revived ${world.taxonomy.getSpeciesName(cmd.cladeId)}`, forceObs: true }
-          : { toast: 'Pan camera over open water to revive fossil' };
-      }
-      case 'applyReefTemplate': {
-        const res = world.applyReefTemplate(cmd.templateId);
-        return {
-          toast:
-            cmd.templateId === 'clear-reefs'
-              ? 'Cleared basalt reef barriers'
-              : `Stamped ${res.label} reef blueprint`,
-          forceObs: true,
-        };
-      }
-      case 'restoreEpoch': {
-        const ok = world.restoreEpoch(cmd.index);
-        if (ok) {
-          this.lastJumpingRemaining = 0;
-          return { toast: `Branched timeline at Gen ${world.maxGeneration} (tick ${world.tick})`, forceObs: true };
-        }
-        return {};
-      }
-      case 'importSnapshot':
-        this.lastJumpingRemaining = 0;
-        world.importSnapshot(cmd.snapshot);
-        return {
-          toast: `Restored biosphere (${world.creatures.length} organisms, Gen ${world.maxGeneration})`,
-          forceObs: true,
-        };
-      case 'startJump':
-        this.lastJumpingRemaining = Math.max(0, Math.round(cmd.ticks));
-        return {};
-      case 'requestExportSnapshot': {
-        const resolve = this.pendingExports.get(cmd.requestId);
-        if (resolve) {
-          this.pendingExports.delete(cmd.requestId);
-          resolve(world.exportSnapshot());
-        }
-        return {};
-      }
     }
   }
 
@@ -507,18 +400,31 @@ export class SimClient {
     return { id: buf[o], x: buf[o + 2], y: buf[o + 3] };
   }
 
-  // ---- High-level wet-lab commands ----
+  // ---- High-level wet-lab & puzzle commands ----
 
   enqueue(cmd: SimCommand): void {
     this.commandQueue.push(cmd);
   }
 
   loadScenario(scenarioId: string): void {
+    this.expectedPuzzleRunId = 0;
+    this.latestFrame = { ...this.latestFrame, puzzle: null };
     this.enqueue({ type: 'loadScenario', scenarioId });
   }
 
+  loadPuzzle(puzzleId: string): number {
+    this.expectedPuzzleRunId++;
+    const runId = this.expectedPuzzleRunId;
+    this.latestFrame = { ...this.latestFrame, puzzle: null };
+    this.enqueue({ type: 'loadPuzzle', puzzleId, runId });
+    return runId;
+  }
+
+  notifyPuzzleStroke(tool: 'rock' | 'stir'): void {
+    this.enqueue({ type: 'puzzleStrokeStart', tool });
+  }
+
   updateConfig(patch: Partial<WorldConfig>): void {
-    // Immediately update local config cache so UI sliders reflect values smoothly
     Object.assign(this.latestObservatory.config, patch);
     this.enqueue({ type: 'setConfig', patch });
   }
@@ -527,8 +433,17 @@ export class SimClient {
     this.enqueue({ type: 'stir', x, y, vx, vy, radius });
   }
 
-  feed(x: number, y: number, amount: number, radius: number, detritusCount: number, spread: number, energy: number): void {
-    this.enqueue({ type: 'feed', x, y, amount, radius, detritusCount, spread, energy });
+  feed(
+    x: number,
+    y: number,
+    amount: number,
+    radius: number,
+    detritusCount: number,
+    spread: number,
+    energy: number,
+    consumeCharge = false
+  ): void {
+    this.enqueue({ type: 'feed', x, y, amount, radius, detritusCount, spread, energy, consumeCharge });
   }
 
   drawRockLine(x0: number, y0: number, x1: number, y1: number, radius: number, solid: boolean): void {
@@ -608,7 +523,6 @@ export class SimClient {
     return new Promise<WorldSnapshotV1>((resolve) => {
       this.pendingExports.set(requestId, resolve);
       this.enqueue({ type: 'requestExportSnapshot', requestId });
-      // Ensure prompt flush even when paused
       this.forceObservatoryNext = true;
     });
   }
