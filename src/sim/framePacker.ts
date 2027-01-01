@@ -459,6 +459,7 @@ export type SimCommand =
       energy: number;
       consumeCharge?: boolean;
     }
+  | { type: 'feedStrokeEnd' }
   | { type: 'rockLine'; x0: number; y0: number; x1: number; y1: number; radius: number; solid: boolean }
   | { type: 'ventToggle'; x: number; y: number }
   | { type: 'jetAdd'; x: number; y: number; angle: number; strength: number; radius: number }

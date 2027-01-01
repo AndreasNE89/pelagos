@@ -83,6 +83,8 @@ export class PelagosApp {
   private trialProgress: TrialProgressMap = {};
   private lastPuzzleDockSig = '';
   private feedStrokeAllowed = false;
+  private feedStrokeActive = false;
+  private stirStrokeCounted = false;
 
   private mode: OpticalMode = 'darkfield';
   private activeTool: ToolId = 'observe';
@@ -291,6 +293,7 @@ export class PelagosApp {
         this.sim.spawnGenome(genome, this.camera.x, this.camera.y, 1, label);
       },
       onConfigPatch: (patch) => {
+        if (this.playMode === 'trials') return;
         this.sim.updateConfig(patch);
       },
       onRestoreEpoch: (epochIndex) => {
@@ -539,6 +542,7 @@ export class PelagosApp {
     if (this.playMode === 'sandbox') return;
     this.playMode = 'sandbox';
     this.inspector.setTrialMode(false);
+    this.observatory.setTrialMode(false);
     this.lastPuzzleDockSig = '';
     this.puzzleHud.update(null);
     this.loadScenario(this.lastSandboxScenarioId);
@@ -586,10 +590,20 @@ export class PelagosApp {
     if (puzzle.defaultSpawnArchetype) {
       this.spawnArchetype = puzzle.defaultSpawnArchetype;
     }
+    if (this.genomeLab.getOpen()) {
+      this.genomeLab.close();
+    }
+    this.feedStrokeActive = false;
+    this.feedStrokeAllowed = false;
+    this.stirStrokeCounted = false;
     this.jetDragStart = null;
 
     const runId = this.sim.loadPuzzle(puzzle.id);
     this.inspector.setTrialMode(true);
+    this.observatory.setTrialMode(true);
+    if (this.observatory.getOpen()) {
+      this.sim.requestObservatoryRefresh();
+    }
     this.puzzleHud.resetForNewTrial(runId);
     this.syncModeSwitchUI();
     this.syncActiveToolUI();
@@ -610,7 +624,14 @@ export class PelagosApp {
     if (inTrials) {
       const idx = getPuzzleIndex(this.activePuzzleId);
       const p = getPuzzleById(this.activePuzzleId);
-      this.trialPickerBtn.innerHTML = `<span class="picker-label">Trial ${idx + 1}: ${p.title}</span><span class="picker-caret" aria-hidden="true">▾</span>`;
+      const label = document.createElement('span');
+      label.className = 'picker-label';
+      label.textContent = `Trial ${idx + 1}: ${p.title}`;
+      const caret = document.createElement('span');
+      caret.className = 'picker-caret';
+      caret.setAttribute('aria-hidden', 'true');
+      caret.textContent = '▾';
+      this.trialPickerBtn.replaceChildren(label, caret);
     }
   }
 
@@ -677,9 +698,11 @@ export class PelagosApp {
       frame.sunEast
     );
 
-    const scen = getScenarioById(frame.scenarioId);
+    const displayName = frame.puzzle
+      ? `Trial ${frame.puzzle.index + 1}: ${frame.puzzle.title}`
+      : getScenarioById(frame.scenarioId).name;
     captureSpecimenPlate(this.fluidCanvas, this.organismCanvas, {
-      scenarioName: scen.name,
+      scenarioName: displayName,
       mode: this.mode,
       organisms: frame.creatureCount,
       species: frame.livingSpeciesCount,
@@ -702,19 +725,38 @@ export class PelagosApp {
   }
 
   private async importBiosphereFile(file: File): Promise<void> {
+    if (this.playMode === 'trials') {
+      this.showToast('Loading saved tanks is available in Sandbox mode');
+      return;
+    }
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as WorldSnapshotV1;
       if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.creatures)) {
         throw new Error('Invalid Pelagos biosphere snapshot');
       }
+      if (this.playMode !== 'sandbox') {
+        this.showToast('Loading saved tanks is available in Sandbox mode');
+        return;
+      }
+      const scen = getScenarioById(parsed.scenarioId);
       this.sim.importSnapshot(parsed);
-      this.scenarioSelect.value = getScenarioById(parsed.scenarioId).id;
+      this.lastSandboxScenarioId = scen.id;
+      this.scenarioSelect.value = scen.id;
       this.selectedCreatureId = null;
       this.followSelected = false;
       this.inspector.clearPreserved();
       this.inspector.setFollowState(false);
+      this.inspector.setTrialMode(false);
+      this.observatory.setTrialMode(false);
+      this.highlightSpeciesId = null;
+      this.lastBulletinTick = -1;
+      this.bulletinEl.classList.add('hidden');
+      this.jumpBtn.classList.remove('active');
+      this.jumpBtn.textContent = '+500 ticks';
       this.observatory.markLabDirty();
+      this.syncModeSwitchUI();
+      this.syncPuzzleDockState(null);
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : 'Could not load biosphere file');
     }
@@ -726,6 +768,12 @@ export class PelagosApp {
       this.showToast('Tool is locked in this trial');
       return;
     }
+    if (this.feedStrokeActive) {
+      this.sim.endFeedStroke();
+      this.feedStrokeActive = false;
+    }
+    this.feedStrokeAllowed = false;
+    this.stirStrokeCounted = false;
     this.activeTool = tool;
     this.jetDragStart = null;
     this.syncActiveToolUI();
@@ -858,6 +906,10 @@ export class PelagosApp {
     const scenario = getScenarioById(id);
     this.playMode = 'sandbox';
     this.inspector.setTrialMode(false);
+    this.observatory.setTrialMode(false);
+    this.feedStrokeActive = false;
+    this.feedStrokeAllowed = false;
+    this.stirStrokeCounted = false;
     this.lastSandboxScenarioId = scenario.id;
     this.lastPuzzleDockSig = '';
     this.puzzleHud.update(null);
@@ -874,6 +926,9 @@ export class PelagosApp {
     this.jumpBtn.textContent = '+500 ticks';
     this.camera.resetView();
     this.observatory.markLabDirty();
+    if (this.observatory.getOpen()) {
+      this.sim.requestObservatoryRefresh();
+    }
     this.syncModeSwitchUI();
     this.syncPuzzleDockState(null);
     this.syncActiveToolUI();
@@ -912,7 +967,9 @@ export class PelagosApp {
       return;
     }
     const frame = this.sim.getFrame();
-    const base = `pelagos-${frame.scenarioId}-gen${frame.maxGeneration}`;
+    const base = frame.puzzle
+      ? `pelagos-trial-${frame.puzzle.index + 1}-${frame.puzzle.puzzleId}`
+      : `pelagos-${frame.scenarioId}-gen${frame.maxGeneration}`;
     const ok = this.clipRecorder.start(
       this.organismCanvas.width,
       this.organismCanvas.height,
@@ -1038,6 +1095,12 @@ export class PelagosApp {
         this.lastPinchDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         this.lastPinchMidX = (pts[0].x + pts[1].x) * 0.5;
         this.lastPinchMidY = (pts[0].y + pts[1].y) * 0.5;
+        if (this.feedStrokeActive) {
+          this.sim.endFeedStroke();
+          this.feedStrokeActive = false;
+        }
+        this.feedStrokeAllowed = false;
+        this.stirStrokeCounted = false;
         this.jetDragStart = null;
         this.isPanning = false;
         this.isPointerDown = false;
@@ -1049,6 +1112,7 @@ export class PelagosApp {
       const w = this.camera.screenToWorld(sx, sy);
 
       this.isPointerDown = true;
+      this.stirStrokeCounted = false;
       this.lastScreenX = sx;
       this.lastScreenY = sy;
       this.lastWorldX = w.x;
@@ -1075,14 +1139,11 @@ export class PelagosApp {
           this.followSelected = false;
           this.inspector.setFollowState(false);
         }
-      } else if (this.activeTool === 'stir') {
-        if (this.playMode === 'trials') {
-          this.sim.notifyPuzzleStroke('stir');
-        }
       } else if (this.activeTool === 'feed') {
         const puzzle = this.sim.getFrame().puzzle;
         const charge = puzzle?.toolCharges.feed;
         this.feedStrokeAllowed = !puzzle || charge === undefined || charge !== 0;
+        this.feedStrokeActive = true;
         this.sim.feed(w.x, w.y, 0.95, 64, 7, 36, 12, true);
       } else if (this.activeTool === 'rock') {
         if (this.playMode === 'trials') {
@@ -1147,6 +1208,10 @@ export class PelagosApp {
         const dy = w.y - this.lastWorldY;
         const dist = Math.hypot(dx, dy);
         if (dist > 0.5) {
+          if (this.playMode === 'trials' && !this.stirStrokeCounted) {
+            this.stirStrokeCounted = true;
+            this.sim.notifyPuzzleStroke('stir');
+          }
           this.sim.stir(w.x, w.y, dx * 7.5, dy * 7.5, 56);
           this.audio.notifyStir(dist * 12);
         }
@@ -1180,6 +1245,12 @@ export class PelagosApp {
         this.jetDragStart = null;
       }
       if (this.activePointers.size === 0) {
+        if (this.feedStrokeActive) {
+          this.sim.endFeedStroke();
+          this.feedStrokeActive = false;
+        }
+        this.feedStrokeAllowed = false;
+        this.stirStrokeCounted = false;
         this.isPointerDown = false;
         this.isPanning = false;
         this.syncActiveToolUI();
@@ -1190,6 +1261,12 @@ export class PelagosApp {
     el.addEventListener('pointerleave', () => {
       this.cursorInCanvas = false;
       if (this.activePointers.size === 0) {
+        if (this.feedStrokeActive) {
+          this.sim.endFeedStroke();
+          this.feedStrokeActive = false;
+        }
+        this.feedStrokeAllowed = false;
+        this.stirStrokeCounted = false;
         this.jetDragStart = null;
         this.isPointerDown = false;
         this.isPanning = false;
@@ -1227,9 +1304,40 @@ export class PelagosApp {
     });
   }
 
+  private isAnyModalOpen(): boolean {
+    return this.puzzleHud.isAnyModalOpen() || this.guideOpen || this.genomeLab.getOpen();
+  }
+
   private bindKeyboard(): void {
     window.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      const key = e.key.toLowerCase();
+      const isTextControl =
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement;
+
+      if (this.isAnyModalOpen()) {
+        if (key === 'escape') {
+          e.preventDefault();
+          if (this.puzzleHud.closeModals()) return;
+          if (this.guideOpen) {
+            this.toggleFieldGuide(false);
+            return;
+          }
+          if (this.genomeLab.getOpen()) {
+            this.genomeLab.close();
+            return;
+          }
+          return;
+        }
+        if (this.guideOpen && !isTextControl && (key === '?' || key === 'h')) {
+          e.preventDefault();
+          this.toggleFieldGuide(false);
+        }
+        return;
+      }
+
+      if (isTextControl) return;
       if (e.code === 'Space') {
         e.preventDefault();
         if (!e.repeat) {
@@ -1239,7 +1347,6 @@ export class PelagosApp {
         return;
       }
 
-      const key = e.key.toLowerCase();
       if (
         key === 'arrowup' ||
         key === 'arrowdown' ||
@@ -1311,17 +1418,6 @@ export class PelagosApp {
         this.inspector.setFollowState(false);
         this.camera.resetView();
       } else if (key === 'escape') {
-        if (this.puzzleHud.closeModals()) {
-          return;
-        }
-        if (this.guideOpen) {
-          this.toggleFieldGuide(false);
-          return;
-        }
-        if (this.genomeLab.getOpen()) {
-          this.genomeLab.close();
-          return;
-        }
         this.selectedCreatureId = null;
         this.followSelected = false;
         this.highlightSpeciesId = null;
@@ -1332,11 +1428,12 @@ export class PelagosApp {
 
     window.addEventListener('keyup', (e) => {
       if (e.code === 'Space') {
-        if (this.spaceHeld && !this.spaceUsedForPan) {
-          this.togglePause();
-        }
+        const shouldToggle = this.spaceHeld && !this.spaceUsedForPan;
         this.spaceHeld = false;
         this.spaceUsedForPan = false;
+        if (shouldToggle && !this.isAnyModalOpen()) {
+          this.togglePause();
+        }
         return;
       }
       this.navKeys.delete(e.key.toLowerCase());
@@ -1346,6 +1443,12 @@ export class PelagosApp {
       this.navKeys.clear();
       this.spaceHeld = false;
       this.spaceUsedForPan = false;
+      if (this.feedStrokeActive) {
+        this.sim.endFeedStroke();
+        this.feedStrokeActive = false;
+      }
+      this.feedStrokeAllowed = false;
+      this.stirStrokeCounted = false;
     });
   }
 
@@ -1387,8 +1490,11 @@ export class PelagosApp {
     this.sim.recordFrameDelta(rawDt);
 
     // Compute simulation steps for this frame and dispatch to Web Worker (or fallback)
-    // Pause trial clock automatically while Field Atlas / Result / Guide modal is open
-    const modalPaused = this.puzzleHud.isAnyModalOpen() || this.guideOpen;
+    // Pause simulation clock automatically while Atlas / Result / Field Guide / Genome Sculptor modal is open
+    const modalPaused = this.isAnyModalOpen();
+    if (modalPaused && this.navKeys.size > 0) {
+      this.navKeys.clear();
+    }
     let steps = 0;
     if (!this.paused && !modalPaused && !this.sim.isJumping()) {
       this.simAccumulator += rawDt * this.simSpeed;
@@ -1426,12 +1532,7 @@ export class PelagosApp {
     }
 
     // Continuous keyboard stage panning (WASD / Arrow keys)
-    if (
-      this.navKeys.size > 0 &&
-      !this.guideOpen &&
-      !this.genomeLab.getOpen() &&
-      !this.puzzleHud.isAnyModalOpen()
-    ) {
+    if (this.navKeys.size > 0 && !modalPaused) {
       let kx = 0;
       let ky = 0;
       if (this.navKeys.has('arrowleft') || this.navKeys.has('a')) kx += 1;
@@ -1472,11 +1573,13 @@ export class PelagosApp {
     this.organismRenderer.render(frame, this.camera, overlay, this.paused ? 0 : rawDt);
 
     if (this.clipRecorder.isRecording()) {
-      const scen = getScenarioById(frame.scenarioId);
+      const displayName = frame.puzzle
+        ? `Trial ${frame.puzzle.index + 1}: ${frame.puzzle.title}`
+        : getScenarioById(frame.scenarioId).name;
       this.clipRecorder.captureFrame(
         this.fluidCanvas,
         this.organismCanvas,
-        `Pelagos — ${scen.name} · Gen ${frame.maxGeneration} · ${this.camera.getMagnification()}×`,
+        `Pelagos — ${displayName} · Gen ${frame.maxGeneration} · ${this.camera.getMagnification()}×`,
         nowMs
       );
       if (this.clipBtn && this.frameCounter % 10 === 0) {

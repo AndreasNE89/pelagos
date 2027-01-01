@@ -50,6 +50,7 @@ export class PuzzleHud {
   private lastRunId = -1;
   private lastStatus: 'playing' | 'won' | 'failed' = 'playing';
   private lastTriggerEl: HTMLElement | null = null;
+  private lastResultTriggerEl: HTMLElement | null = null;
 
   // Cached in-place HUD refs
   private indexEl: HTMLElement;
@@ -84,7 +85,7 @@ export class PuzzleHud {
         <p class="trial-hud-sub" data-ref="sub"></p>
         <div class="trial-meta-row">
           <span class="trial-meta-item">Time left <strong class="num" data-ref="timer">30.0s</strong></span>
-          <span class="trial-meta-item">Actions <strong class="num" data-ref="actions">0 / par 1</strong></span>
+          <span class="trial-meta-item">Actions <strong class="num" data-ref="actions">0 (par 1)</strong></span>
         </div>
         <div class="trial-timer-track"><div class="trial-timer-fill" data-ref="timer-fill"></div></div>
         <div class="trial-objectives" data-ref="objectives"></div>
@@ -136,21 +137,31 @@ export class PuzzleHud {
     // 2. Victory / Retry Overlay Modal
     this.resultBackdropEl = document.createElement('div');
     this.resultBackdropEl.className = 'trial-modal-backdrop hidden';
+    this.resultBackdropEl.tabIndex = -1;
     this.resultBackdropEl.setAttribute('role', 'dialog');
     this.resultBackdropEl.setAttribute('aria-modal', 'true');
     this.resultBackdropEl.setAttribute('aria-label', 'Field trial result');
     this.resultBackdropEl.addEventListener('click', (e) => {
       if (e.target === this.resultBackdropEl) this.closeResult();
     });
+    this.resultBackdropEl.addEventListener('keydown', (e) => {
+      if (!this.resultOpen) return;
+      this.trapDialogTab(this.resultBackdropEl, e);
+    });
 
     // 3. Field Trials Atlas Modal (8-trial campaign map)
     this.atlasBackdropEl = document.createElement('div');
     this.atlasBackdropEl.className = 'trial-modal-backdrop hidden';
+    this.atlasBackdropEl.tabIndex = -1;
     this.atlasBackdropEl.setAttribute('role', 'dialog');
     this.atlasBackdropEl.setAttribute('aria-modal', 'true');
     this.atlasBackdropEl.setAttribute('aria-label', 'Pelagos field trials atlas');
     this.atlasBackdropEl.addEventListener('click', (e) => {
       if (e.target === this.atlasBackdropEl) this.closeAtlas();
+    });
+    this.atlasBackdropEl.addEventListener('keydown', (e) => {
+      if (!this.atlasOpen) return;
+      this.trapDialogTab(this.atlasBackdropEl, e);
     });
   }
 
@@ -183,8 +194,16 @@ export class PuzzleHud {
   }
 
   openAtlas(triggerEl?: HTMLElement): void {
-    this.closeResult();
-    this.lastTriggerEl = triggerEl ?? null;
+    const activeEl = document.activeElement as HTMLElement | null;
+    const fallback =
+      triggerEl ??
+      (activeEl &&
+      !this.atlasBackdropEl.contains(activeEl) &&
+      !this.resultBackdropEl.contains(activeEl)
+        ? activeEl
+        : this.lastResultTriggerEl);
+    this.closeResult(false);
+    this.lastTriggerEl = fallback && fallback.isConnected ? fallback : null;
     this.atlasOpen = true;
     this.renderAtlas();
     this.atlasBackdropEl.classList.remove('hidden');
@@ -195,14 +214,53 @@ export class PuzzleHud {
     if (!this.atlasOpen) return;
     this.atlasOpen = false;
     this.atlasBackdropEl.classList.add('hidden');
-    this.lastTriggerEl?.focus();
+    const trigger = this.lastTriggerEl;
     this.lastTriggerEl = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    }
   }
 
-  closeResult(): void {
+  closeResult(restoreFocus = true): void {
     if (!this.resultOpen) return;
     this.resultOpen = false;
     this.resultBackdropEl.classList.add('hidden');
+    const trigger = this.lastResultTriggerEl;
+    this.lastResultTriggerEl = null;
+    if (restoreFocus && trigger && trigger.isConnected) {
+      trigger.focus();
+    }
+  }
+
+  private trapDialogTab(container: HTMLElement, e: KeyboardEvent): void {
+    if (e.key !== 'Tab') return;
+    const selector =
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const focusables = Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+      (el) =>
+        !el.classList.contains('hidden') &&
+        el.getClientRects().length > 0 &&
+        window.getComputedStyle(el).visibility !== 'hidden'
+    );
+    if (focusables.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+
+    if (e.shiftKey) {
+      if (!active || !focusables.includes(active) || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else {
+      if (!active || !focusables.includes(active) || active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
   }
 
   resetForNewTrial(expectedRunId?: number): void {
@@ -255,13 +313,18 @@ export class PuzzleHud {
     const remTicks = Math.max(0, packet.timeLimitTicks - packet.tick);
     const remSec = (remTicks / 30).toFixed(1);
     const remFrac = clamp(remTicks / Math.max(1, packet.timeLimitTicks), 0, 1);
-    this.timerValEl.textContent = packet.status === 'won' ? 'Solved' : `${remSec}s`;
+    this.timerValEl.textContent =
+      packet.status === 'won'
+        ? 'Solved'
+        : packet.status === 'failed'
+          ? 'Failed'
+          : `${remSec}s`;
     this.timerFillEl.style.width = `${Math.round(remFrac * 100)}%`;
     this.timerFillEl.className =
       'trial-timer-fill' +
       (packet.status === 'won'
         ? ' done'
-        : remFrac < 0.14
+        : packet.status === 'failed' || remFrac < 0.14
           ? ' danger'
           : remFrac < 0.3
             ? ' warn'
@@ -325,6 +388,9 @@ export class PuzzleHud {
 
   private openResultModal(packet: PuzzleStatePacket): void {
     this.closeAtlas();
+    const activeEl = document.activeElement as HTMLElement | null;
+    this.lastResultTriggerEl =
+      activeEl && !this.resultBackdropEl.contains(activeEl) ? activeEl : null;
     this.resultOpen = true;
     const isWin = packet.status === 'won';
     const elapsedSec = (packet.tick / 30).toFixed(1);
@@ -401,8 +467,12 @@ export class PuzzleHud {
       this.closeResult();
     });
     this.resultBackdropEl.querySelector('[data-act="open-atlas"]')?.addEventListener('click', () => {
-      this.closeResult();
-      this.openAtlas();
+      const trigger =
+        this.lastResultTriggerEl && this.lastResultTriggerEl.isConnected
+          ? this.lastResultTriggerEl
+          : undefined;
+      this.closeResult(false);
+      this.openAtlas(trigger);
     });
 
     this.resultBackdropEl.classList.remove('hidden');

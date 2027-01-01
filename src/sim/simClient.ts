@@ -31,6 +31,28 @@ export interface SimClientCallbacks {
 }
 
 /**
+ * Strip stale puzzle state and puzzle audio events from an in-flight Worker frame
+ * that predates the latest `loadPuzzle`, `loadScenario`, or `importSnapshot` call.
+ * Returns `true` when stale puzzle data was dropped.
+ */
+export function sanitizeStalePuzzleFrame(
+  frame: RenderFramePacket,
+  expectedPuzzleRunId: number
+): boolean {
+  const isStale =
+    frame.puzzle !== null &&
+    (expectedPuzzleRunId === 0 || frame.puzzle.runId !== expectedPuzzleRunId);
+  if (!isStale) return false;
+  frame.puzzle = null;
+  if (frame.events.length > 0) {
+    frame.events = frame.events.filter(
+      (ev) => ev.type !== 'puzzle-win' && ev.type !== 'puzzle-fail' && ev.type !== 'objective'
+    );
+  }
+  return true;
+}
+
+/**
  * Main-thread simulation client driving PelagosWorld in a dedicated Web Worker
  * with zero-copy ping-pong Transferable buffers — and automatic transparent
  * fallback to synchronous in-thread stepping if Workers are unavailable.
@@ -127,15 +149,8 @@ export class SimClient {
 
     if (msg.type === 'frame') {
       const prevBuffers = this.latestFrame.buffers;
-      // Drop stale puzzle status from in-flight frames that predate a newer loadPuzzle/loadScenario call
-      if (
-        (this.expectedPuzzleRunId === 0 && msg.frame.puzzle !== null) ||
-        (this.expectedPuzzleRunId > 0 &&
-          msg.frame.puzzle !== null &&
-          msg.frame.puzzle.runId !== this.expectedPuzzleRunId)
-      ) {
-        msg.frame.puzzle = null;
-      }
+      // Drop stale puzzle status & audio events from in-flight frames that predate a newer loadPuzzle/loadScenario/importSnapshot call
+      sanitizeStalePuzzleFrame(msg.frame, this.expectedPuzzleRunId);
       this.latestFrame = msg.frame;
       this.workerBusy = false;
       this.smoothedSimMs = msg.frame.simMsPerTick;
@@ -267,33 +282,36 @@ export class SimClient {
     let stepsRan = 0;
     const t0 = performance.now();
     if (this.lastJumpingRemaining > 0) {
+      const wasPlaying = world.puzzleRuntime?.status === 'playing';
       const chunk = Math.min(20, this.lastJumpingRemaining);
       const startTick = world.tick;
       world.stepMany(chunk);
       const actualSteps = world.tick - startTick;
-      this.lastJumpingRemaining =
-        world.puzzleRuntime && world.puzzleRuntime.status !== 'playing'
-          ? 0
-          : Math.max(0, this.lastJumpingRemaining - chunk);
-      stepsRan = Math.max(1, actualSteps);
+      const endedTrial =
+        wasPlaying && world.puzzleRuntime !== null && world.puzzleRuntime.status !== 'playing';
+      this.lastJumpingRemaining = endedTrial ? 0 : Math.max(0, this.lastJumpingRemaining - chunk);
+      stepsRan = actualSteps;
       if (!world.activePuzzle) {
         world.drainEvents();
       }
       if (this.lastJumpingRemaining <= 0) {
         forceObs = true;
-        if (!world.puzzleRuntime || world.puzzleRuntime.status === 'playing') {
+        if (!endedTrial) {
           toastMessage = `Advanced to generation ${world.maxGeneration}`;
         }
         this.callbacks.onJumpComplete();
       }
     } else if (steps > 0) {
+      const wasPlaying = world.puzzleRuntime?.status === 'playing';
+      let ran = 0;
       for (let s = 0; s < steps; s++) {
         world.step();
-        if (world.puzzleRuntime && world.puzzleRuntime.status !== 'playing') {
+        ran++;
+        if (wasPlaying && world.puzzleRuntime && world.puzzleRuntime.status !== 'playing') {
           break;
         }
       }
-      stepsRan = steps;
+      stepsRan = ran;
     }
     const elapsed = performance.now() - t0;
     if (stepsRan > 0) {
@@ -425,7 +443,9 @@ export class SimClient {
   }
 
   updateConfig(patch: Partial<WorldConfig>): void {
-    Object.assign(this.latestObservatory.config, patch);
+    if (this.expectedPuzzleRunId === 0) {
+      Object.assign(this.latestObservatory.config, patch);
+    }
     this.enqueue({ type: 'setConfig', patch });
   }
 
@@ -444,6 +464,10 @@ export class SimClient {
     consumeCharge = false
   ): void {
     this.enqueue({ type: 'feed', x, y, amount, radius, detritusCount, spread, energy, consumeCharge });
+  }
+
+  endFeedStroke(): void {
+    this.enqueue({ type: 'feedStrokeEnd' });
   }
 
   drawRockLine(x0: number, y0: number, x1: number, y1: number, radius: number, solid: boolean): void {
@@ -510,6 +534,7 @@ export class SimClient {
   }
 
   importSnapshot(snapshot: WorldSnapshotV1): void {
+    this.expectedPuzzleRunId = 0;
     this.enqueue({ type: 'importSnapshot', snapshot });
   }
 

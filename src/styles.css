@@ -1146,6 +1146,19 @@ body,
   color: var(--coral-predator);
 }
 
+.mini-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.mini-btn:disabled:hover {
+  border-color: var(--hairline);
+}
+
+.trial-lock-note {
+  color: var(--amber-spore);
+}
+
 /* Laboratory controls & field notes */
 .lab-section {
   display: flex;
@@ -1183,6 +1196,11 @@ input[type='range'] {
   cursor: pointer;
 }
 
+input[type='range']:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
 .toggle-row {
   display: flex;
   justify-content: space-between;
@@ -1191,6 +1209,11 @@ input[type='range'] {
   color: var(--salt-ivory);
   padding-top: 6px;
   cursor: pointer;
+}
+
+.toggle-row.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .optical-switch {

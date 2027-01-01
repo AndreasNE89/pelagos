@@ -62,6 +62,9 @@ export function executeWorldCommand(
       return {};
     }
     case 'setConfig': {
+      if (world.activePuzzle) {
+        return { toast: 'Environment parameters are locked during field trials' };
+      }
       Object.assign(world.config, cmd.patch);
       return {};
     }
@@ -74,15 +77,26 @@ export function executeWorldCommand(
     case 'feed': {
       if (cmd.consumeCharge) {
         const check = world.canUseTool('feed');
-        if (!check.ok) return { toast: check.reason };
+        if (!check.ok) {
+          world.puzzleFeedStrokeBudget = 0;
+          return { toast: check.reason };
+        }
         world.recordPuzzleToolUse('feed', true);
-      } else if (world.activePuzzle && !world.activePuzzle.allowedTools.includes('feed')) {
-        return {};
+        world.puzzleFeedStrokeBudget = world.activePuzzle ? 12 : 0;
+      } else if (world.activePuzzle) {
+        if (!world.activePuzzle.allowedTools.includes('feed') || world.puzzleFeedStrokeBudget <= 0) {
+          return {};
+        }
+        world.puzzleFeedStrokeBudget--;
       }
       world.fluid.addNutrient(cmd.x, cmd.y, cmd.amount, cmd.radius);
       if (cmd.detritusCount > 0) {
         world.spawnDetritusCluster(cmd.x, cmd.y, cmd.detritusCount, cmd.spread, 158, cmd.energy);
       }
+      return {};
+    }
+    case 'feedStrokeEnd': {
+      world.puzzleFeedStrokeBudget = 0;
       return {};
     }
     case 'rockLine': {
@@ -164,13 +178,11 @@ export function executeWorldCommand(
       return { toast: 'Cannot spawn inside solid reef' };
     }
     case 'spawnGenome': {
-      if (world.activePuzzle && !world.activePuzzle.allowedTools.includes('spawn')) {
-        return { toast: 'Spawning is locked in this trial' };
+      if (world.activePuzzle) {
+        return { toast: 'Custom specimen release is disabled during field trials' };
       }
       let lastId: number | undefined;
       for (let i = 0; i < cmd.count; i++) {
-        const check = world.canUseTool('spawn');
-        if (!check.ok) break;
         const sx = cmd.count === 1 ? cmd.x : cmd.x + world.rng.range(-78, 78);
         const sy = cmd.count === 1 ? cmd.y : cmd.y + world.rng.range(-58, 58);
         const pt = findOpenWaterNear(world, sx, sy);
@@ -178,7 +190,6 @@ export function executeWorldCommand(
         const c = world.spawnGenome(cmd.genome, pt.x, pt.y, i === 0 ? cmd.label : undefined);
         if (c) {
           lastId = c.id;
-          world.recordPuzzleToolUse('spawn', true);
         }
       }
       if (lastId !== undefined) {
@@ -248,6 +259,9 @@ export function executeWorldCommand(
       return {};
     }
     case 'importSnapshot': {
+      if (world.activePuzzle) {
+        return { toast: 'Loading saved tanks is available in Sandbox mode' };
+      }
       hooks.onResetJump();
       world.importSnapshot(cmd.snapshot);
       return {

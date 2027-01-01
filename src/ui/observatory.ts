@@ -50,6 +50,7 @@ export class ObservatoryDrawer {
   private callbacks: ObservatoryCallbacks;
 
   private isOpen = false;
+  private inTrialMode = false;
   private highlightedSpeciesId: number | null = null;
   private selectedCladeId: number | null = null;
   private cladeFilter: CladeFilter = 'all';
@@ -63,6 +64,7 @@ export class ObservatoryDrawer {
   private cladeRowMap: Map<number, SVGGElement> = new Map();
   private lastMonographKey = '';
   private labBuilt = false;
+  private lastLabScenarioId = '';
   private telemetryBuilt = false;
   private pointerDownInBody = false;
   private scrubbedEpochIndex: number | null = null;
@@ -125,6 +127,18 @@ export class ObservatoryDrawer {
 
   getOpen(): boolean {
     return this.isOpen;
+  }
+
+  setTrialMode(inTrial: boolean): void {
+    if (this.inTrialMode === inTrial) return;
+    this.inTrialMode = inTrial;
+    this.jarDirty = true;
+    this.labBuilt = false;
+    this.lastMonographKey = '';
+    this.lastRenderedObsRef = null;
+    if (this.isOpen && this.lastObsRef) {
+      this.renderActiveTab(this.lastObsRef, this.lastPerfRef, this.lastJarRef, true);
+    }
   }
 
   setTab(tab: ObservatoryTab): void {
@@ -205,9 +219,10 @@ export class ObservatoryDrawer {
         this.jarDirty = false;
       }
     } else if (this.activeTab === 'lab') {
-      if (force || !this.labBuilt) {
+      if (force || !this.labBuilt || obs.scenarioId !== this.lastLabScenarioId) {
         this.renderLab(obs);
         this.labBuilt = true;
+        this.lastLabScenarioId = obs.scenarioId;
         this.lastRenderTick = obs.tick;
         this.lastRenderedObsRef = obs;
       } else if (isFreshObs || Math.abs(obs.tick - this.lastRenderTick) >= 20) {
@@ -307,12 +322,12 @@ export class ObservatoryDrawer {
         const act = btn.dataset.act;
         if (act === 'clade-locate' && selected && selected.livingCount > 0) {
           this.callbacks.onFocusSpeciesMember(selected.id);
-        } else if (act === 'clade-revive' && selected) {
+        } else if (act === 'clade-revive' && selected && !this.inTrialMode) {
           this.callbacks.onReviveClade(selected.id);
           this.lastMonographKey = '';
         } else if (act === 'clade-collect' && selected) {
           this.callbacks.onCollectClade(selected);
-        } else if (act === 'clade-sculpt' && selected) {
+        } else if (act === 'clade-sculpt' && selected && !this.inTrialMode) {
           this.callbacks.onSculptClade(selected);
         } else if (act === 'clade-clear') {
           this.selectedCladeId = null;
@@ -579,7 +594,7 @@ export class ObservatoryDrawer {
     if (hintEl) hintEl.classList.toggle('hidden', selectedClade !== null);
 
     const monoKey = selectedClade
-      ? `${selectedClade.id}:${selectedClade.livingCount}:${selectedClade.peakPopulation}:${selectedClade.peakGeneration}:${selectedClade.extinctTick ?? 'L'}`
+      ? `${selectedClade.id}:${selectedClade.livingCount}:${selectedClade.peakPopulation}:${selectedClade.peakGeneration}:${selectedClade.extinctTick ?? 'L'}:${this.inTrialMode ? 1 : 0}`
       : 'none';
     if (monoSlot && monoKey !== this.lastMonographKey) {
       this.lastMonographKey = monoKey;
@@ -607,6 +622,8 @@ export class ObservatoryDrawer {
       ? `Living · ${c.livingCount} active (peak ${c.peakPopulation})`
       : `Extinct Fossil · Peak ${c.peakPopulation}`;
 
+    const lockedAttr = this.inTrialMode ? ' disabled title="Available in Sandbox mode"' : '';
+
     return `
       <div class="clade-monograph">
         <div class="clade-mono-top">
@@ -627,11 +644,11 @@ export class ObservatoryDrawer {
         </div>
         <div class="clade-mono-actions">
           ${isLiving ? `<button class="mini-btn primary" data-act="clade-locate">Locate</button>` : ''}
-          <button class="mini-btn ${!isLiving ? 'primary' : ''}" data-act="clade-revive">${
+          <button class="mini-btn ${!isLiving ? 'primary' : ''}" data-act="clade-revive"${lockedAttr}>${
             isLiving ? 'Spawn founder' : 'Revive fossil'
           }</button>
           <button class="mini-btn" data-act="clade-collect">Collect</button>
-          <button class="mini-btn" data-act="clade-sculpt">Sculpt</button>
+          <button class="mini-btn" data-act="clade-sculpt"${lockedAttr}>Sculpt</button>
         </div>
       </div>
     `;
@@ -742,7 +759,7 @@ export class ObservatoryDrawer {
       });
 
       this.bodyEl.querySelector('[data-act="branch-epoch"]')?.addEventListener('click', () => {
-        if (!this.lastObsRef || this.lastObsRef.epochs.length === 0) return;
+        if (this.inTrialMode || !this.lastObsRef || this.lastObsRef.epochs.length === 0) return;
         const idx = this.scrubbedEpochIndex ?? Math.max(0, this.lastObsRef.epochs.length - 1);
         this.scrubbedEpochIndex = null;
         this.callbacks.onRestoreEpoch(idx);
@@ -876,7 +893,8 @@ export class ObservatoryDrawer {
     )}, 75%, 64%)"></span><span><strong>${escapeHtml(ep.label)}</strong> · t${ep.tick} · ${
       ep.totalPop
     } org · ${ep.speciesCount} spp</span>`;
-    branchBtn.disabled = epochs.length <= 1;
+    branchBtn.disabled = this.inTrialMode || epochs.length <= 1;
+    branchBtn.title = this.inTrialMode ? 'Available in Sandbox mode' : '';
     branchBtn.textContent = isPast ? `Branch t${ep.tick}` : 'Rewind latest';
   }
 
@@ -992,6 +1010,8 @@ export class ObservatoryDrawer {
       }
     }
 
+    const lockedAttr = this.inTrialMode ? ' disabled title="Available in Sandbox mode"' : '';
+
     const cardsHtml =
       jar.length === 0
         ? `<div class="empty-jar">No collected specimens yet. Click any living organism in the tank and choose Collect to preserve its genome here.</div>`
@@ -1004,7 +1024,7 @@ export class ObservatoryDrawer {
                 <div class="jar-name">${escapeHtml(s.speciesName)}</div>
                 <div class="jar-meta">Gen ${s.generation}, ${s.trophicGuild}</div>
                 <div class="jar-btns">
-                  <button class="mini-btn primary" data-act="spawn" data-id="${s.id}">Release</button>
+                  <button class="mini-btn primary" data-act="spawn" data-id="${s.id}"${lockedAttr}>Release</button>
                   <button class="mini-btn" data-act="copy" data-id="${s.id}">Copy DNA</button>
                   <button class="mini-btn danger" data-act="del" data-id="${s.id}">Remove</button>
                 </div>
@@ -1025,7 +1045,7 @@ export class ObservatoryDrawer {
         .join('');
 
     this.bodyEl.innerHTML = `
-      <button class="action-btn primary full-width" data-act="open-sculptor">Open genome sculptor</button>
+      <button class="action-btn primary full-width" data-act="open-sculptor"${lockedAttr}>Open genome sculptor</button>
 
       <div class="splicer-box">
         <div class="section-head">
@@ -1038,7 +1058,7 @@ export class ObservatoryDrawer {
             <div class="splicer-controls">
               <select id="splice-parent-a" name="spliceParentA" class="select-input" data-ref="splice-a">${optionHtml(this.spliceParentA)}</select>
               <select id="splice-parent-b" name="spliceParentB" class="select-input" data-ref="splice-b">${optionHtml(this.spliceParentB)}</select>
-              <button class="action-btn primary full-width" data-act="splice">Splice and release hybrid</button>
+              <button class="action-btn primary full-width" data-act="splice"${lockedAttr}>Splice and release hybrid</button>
             </div>
           `
             : `<p class="obs-caption">Collect at least two evolved organisms from the tank to crossbreed their genomes and CTRNN neural networks.</p>`
@@ -1058,6 +1078,7 @@ export class ObservatoryDrawer {
     `;
 
     this.bodyEl.querySelector('[data-act="open-sculptor"]')?.addEventListener('click', () => {
+      if (this.inTrialMode) return;
       this.callbacks.onOpenSculptor();
     });
 
@@ -1068,6 +1089,7 @@ export class ObservatoryDrawer {
 
     this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-act="spawn"]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.inTrialMode) return;
         const sp = jar.find((item) => item.id === btn.dataset.id);
         if (sp) this.callbacks.onSpawnSpecimen(sp);
       });
@@ -1101,6 +1123,7 @@ export class ObservatoryDrawer {
     });
 
     this.bodyEl.querySelector('[data-act="splice"]')?.addEventListener('click', () => {
+      if (this.inTrialMode) return;
       const a = jar.find((s) => s.id === this.spliceParentA);
       const b = jar.find((s) => s.id === this.spliceParentB);
       if (!a || !b) return;
@@ -1137,6 +1160,8 @@ export class ObservatoryDrawer {
   /** Wet-Lab Environment Controls + Biosphere Archive + Evolutionary Challenges + Scenarios + Field Notes. */
   private renderLab(obs: ObservatoryPacket): void {
     const cfg = obs.config;
+    const locked = this.inTrialMode;
+    const lockedAttr = locked ? ' disabled' : '';
 
     const scenarioItems = SCENARIOS.map(
       (s) => `
@@ -1150,16 +1175,21 @@ export class ObservatoryDrawer {
     this.bodyEl.innerHTML = `
       <div class="lab-section">
         <div class="section-head"><span>Environment parameters</span></div>
-        ${this.sliderHtml('sunlight', 'Solar illumination', cfg.sunlight, 0, 1.5, 0.05, `${Math.round(cfg.sunlight * 100)}%`)}
-        ${this.sliderHtml('mutationRate', 'Mutation rate', cfg.mutationRate, 0.02, 0.65, 0.01, `${Math.round(cfg.mutationRate * 100)}%`)}
-        ${this.sliderHtml('ventIntensity', 'Hydrothermal vent flow', cfg.ventIntensity, 0, 2.0, 0.05, `${Math.round(cfg.ventIntensity * 100)}%`)}
-        ${this.sliderHtml('vorticity', 'Fluid vorticity', cfg.vorticity, 0, 3.2, 0.05, cfg.vorticity.toFixed(2))}
-        ${this.sliderHtml('viscosity', 'Water viscosity', cfg.viscosity, 0.0006, 0.012, 0.0001, cfg.viscosity.toFixed(4))}
-        ${this.sliderHtml('carryingCapacity', 'Carrying capacity', cfg.carryingCapacity, 80, 260, 5, `${cfg.carryingCapacity}`)}
-        <label class="toggle-row" for="toggle-diurnal">
+        ${
+          locked
+            ? `<p class="obs-caption trial-lock-note">Environment parameters and tank loading are locked during Field Trials.</p>`
+            : ''
+        }
+        ${this.sliderHtml('sunlight', 'Solar illumination', cfg.sunlight, 0, 1.5, 0.05, `${Math.round(cfg.sunlight * 100)}%`, locked)}
+        ${this.sliderHtml('mutationRate', 'Mutation rate', cfg.mutationRate, 0.02, 0.65, 0.01, `${Math.round(cfg.mutationRate * 100)}%`, locked)}
+        ${this.sliderHtml('ventIntensity', 'Hydrothermal vent flow', cfg.ventIntensity, 0, 2.0, 0.05, `${Math.round(cfg.ventIntensity * 100)}%`, locked)}
+        ${this.sliderHtml('vorticity', 'Fluid vorticity', cfg.vorticity, 0, 3.2, 0.05, cfg.vorticity.toFixed(2), locked)}
+        ${this.sliderHtml('viscosity', 'Water viscosity', cfg.viscosity, 0.0006, 0.012, 0.0001, cfg.viscosity.toFixed(4), locked)}
+        ${this.sliderHtml('carryingCapacity', 'Carrying capacity', cfg.carryingCapacity, 80, 260, 5, `${cfg.carryingCapacity}`, locked)}
+        <label class="toggle-row${locked ? ' disabled' : ''}" for="toggle-diurnal">
           <span>Diurnal day and night cycle</span>
           <span class="optical-switch">
-            <input id="toggle-diurnal" name="diurnalCycle" type="checkbox" data-toggle="diurnalCycle" ${cfg.diurnalCycle ? 'checked' : ''} />
+            <input id="toggle-diurnal" name="diurnalCycle" type="checkbox" data-toggle="diurnalCycle" ${cfg.diurnalCycle ? 'checked' : ''}${lockedAttr} />
             <span class="optical-switch-track"></span>
           </span>
         </label>
@@ -1169,7 +1199,7 @@ export class ObservatoryDrawer {
         <div class="section-head"><span>Biosphere archive</span></div>
         <div class="archive-actions">
           <button class="action-btn" data-act="export-tank">Save tank</button>
-          <button class="action-btn" data-act="import-tank">Load tank</button>
+          <button class="action-btn" data-act="import-tank"${locked ? ' disabled title="Available in Sandbox mode"' : ''}>Load tank</button>
           <button class="action-btn primary" data-act="capture-plate">Capture plate</button>
           <input id="tank-file-input" name="tankFile" type="file" accept="application/json,.json" class="hidden" data-ref="tank-file" />
         </div>
@@ -1199,6 +1229,7 @@ export class ObservatoryDrawer {
 
     this.bodyEl.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach((slider) => {
       slider.addEventListener('input', () => {
+        if (this.inTrialMode) return;
         const key = slider.dataset.param as keyof WorldConfig;
         const val = Number(slider.value);
         const labelVal = slider.parentElement?.querySelector('.slider-val');
@@ -1218,6 +1249,7 @@ export class ObservatoryDrawer {
     });
 
     this.bodyEl.querySelector<HTMLInputElement>('[data-toggle="diurnalCycle"]')?.addEventListener('change', (e) => {
+      if (this.inTrialMode) return;
       this.callbacks.onConfigPatch({ diurnalCycle: (e.target as HTMLInputElement).checked });
     });
 
@@ -1226,9 +1258,14 @@ export class ObservatoryDrawer {
     });
     const fileIn = this.bodyEl.querySelector<HTMLInputElement>('[data-ref="tank-file"]');
     this.bodyEl.querySelector('[data-act="import-tank"]')?.addEventListener('click', () => {
+      if (this.inTrialMode) return;
       fileIn?.click();
     });
     fileIn?.addEventListener('change', () => {
+      if (this.inTrialMode) {
+        fileIn.value = '';
+        return;
+      }
       const f = fileIn.files?.[0];
       if (f) this.callbacks.onImportWorldFile(f);
       fileIn.value = '';
@@ -1297,7 +1334,8 @@ export class ObservatoryDrawer {
     min: number,
     max: number,
     step: number,
-    display: string
+    display: string,
+    disabled = false
   ): string {
     return `
       <div class="slider-row">
@@ -1305,7 +1343,7 @@ export class ObservatoryDrawer {
           <label for="lab-${param}">${label}</label>
           <span class="slider-val num">${display}</span>
         </div>
-        <input id="lab-${param}" name="${param}" type="range" data-param="${param}" min="${min}" max="${max}" step="${step}" value="${value}" />
+        <input id="lab-${param}" name="${param}" type="range" data-param="${param}" min="${min}" max="${max}" step="${step}" value="${value}"${disabled ? ' disabled' : ''} />
       </div>
     `;
   }

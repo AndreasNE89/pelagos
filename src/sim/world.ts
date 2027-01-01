@@ -123,6 +123,7 @@ export class PelagosWorld {
   activePuzzle: PuzzleDefinition | null = null;
   puzzleRuntime: PuzzleRuntime | null = null;
   puzzlePacket: PuzzleStatePacket | null = null;
+  puzzleFeedStrokeBudget = 0;
 
   /** Per-frame events drained by the audio engine & UI. */
   pendingEvents: SimEvent[] = [];
@@ -141,6 +142,7 @@ export class PelagosWorld {
   private lastEchoEventTick = -999;
   private lastEpochCaptureTick = -9999;
   private suppressEpochAutoCapture = false;
+  private suppressPuzzlePacketBuild = false;
   private foodWebEdges = new Map<
     string,
     {
@@ -232,6 +234,7 @@ export class PelagosWorld {
     this.activePuzzle = null;
     this.puzzleRuntime = null;
     this.puzzlePacket = null;
+    this.puzzleFeedStrokeBudget = 0;
 
     this.creatures = [];
     this.detritus = [];
@@ -379,6 +382,7 @@ export class PelagosWorld {
 
     this.activePuzzle = puzzle;
     this.puzzleRuntime = createPuzzleRuntime(puzzle, runId);
+    this.puzzleFeedStrokeBudget = 0;
 
     const archetypeSpecies = new Map<ArchetypeId, number>();
 
@@ -558,7 +562,7 @@ export class PelagosWorld {
       this.puzzlePacket = null;
       return;
     }
-    const res = evaluatePuzzleStep(this, this.activePuzzle, this.puzzleRuntime);
+    const res = evaluatePuzzleStep(this, this.activePuzzle, this.puzzleRuntime, false, true);
     this.puzzlePacket = res.packet;
   }
 
@@ -699,11 +703,16 @@ export class PelagosWorld {
   /** Advance many ticks quickly (used by +500 ticks fast-jump), batching epoch captures. */
   stepMany(count: number, dt = FIXED_DT): void {
     const prevSuppress = this.suppressEpochAutoCapture;
+    const prevSuppressPacket = this.suppressPuzzlePacketBuild;
+    const wasPlaying = this.puzzleRuntime?.status === 'playing';
+    let transitioned = false;
     this.suppressEpochAutoCapture = true;
+    this.suppressPuzzlePacketBuild = count > 1;
     try {
       for (let i = 0; i < count; i++) {
         this.step(dt);
-        if (this.puzzleRuntime && this.puzzleRuntime.status !== 'playing') {
+        if (wasPlaying && this.puzzleRuntime && this.puzzleRuntime.status !== 'playing') {
+          transitioned = true;
           break;
         }
         if (i > 0 && i % 250 === 0) {
@@ -712,6 +721,10 @@ export class PelagosWorld {
       }
     } finally {
       this.suppressEpochAutoCapture = prevSuppress;
+      this.suppressPuzzlePacketBuild = prevSuppressPacket;
+    }
+    if (this.activePuzzle && this.puzzleRuntime && !transitioned && count > 1) {
+      this.refreshPuzzlePacket();
     }
     if (this.tick - this.lastEpochCaptureTick >= 90) {
       this.captureEpoch();
@@ -903,6 +916,7 @@ export class PelagosWorld {
     this.activePuzzle = null;
     this.puzzleRuntime = null;
     this.puzzlePacket = null;
+    this.puzzleFeedStrokeBudget = 0;
 
     this.creatures = [];
     this.detritus = [];
@@ -1275,15 +1289,23 @@ export class PelagosWorld {
     // 10. Real-time puzzle objective evaluation (Field Trials mode)
     if (this.activePuzzle && this.puzzleRuntime) {
       const prevStatus = this.puzzleRuntime.status;
-      const res = evaluatePuzzleStep(this, this.activePuzzle, this.puzzleRuntime);
-      this.puzzlePacket = res.packet;
+      const res = evaluatePuzzleStep(
+        this,
+        this.activePuzzle,
+        this.puzzleRuntime,
+        true,
+        !this.suppressPuzzlePacketBuild
+      );
+      if (res.packet) {
+        this.puzzlePacket = res.packet;
+      }
       if (prevStatus === 'playing') {
         if (res.justWon) {
           this.taxonomy.addNote(
             this.tick,
             this.maxGeneration,
             'milestone',
-            `Solved trial "${this.activePuzzle.title}" (${res.packet.starsEarned}★ in ${(this.tick / 30).toFixed(1)}s)`
+            `Solved trial "${this.activePuzzle.title}" (${this.puzzleRuntime.starsEarned}★ in ${(this.tick / 30).toFixed(1)}s)`
           );
           this.pendingEvents.push({
             type: 'puzzle-win',
@@ -1297,7 +1319,7 @@ export class PelagosWorld {
             this.tick,
             this.maxGeneration,
             'extinction',
-            `Trial failed: ${res.packet.failReason ?? 'Time elapsed'}`
+            `Trial failed: ${this.puzzleRuntime.failReason ?? 'Time elapsed'}`
           );
           this.pendingEvents.push({
             type: 'puzzle-fail',

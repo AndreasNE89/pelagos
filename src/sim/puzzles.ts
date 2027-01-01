@@ -77,7 +77,12 @@ export interface PuzzleDefinition {
   config: Partial<WorldConfig>;
   zones: readonly PuzzleZone[];
   setup: (w: PuzzleSetupHelper) => void;
-  evaluate: (world: PuzzleWorldRef, rt: PuzzleRuntime) => PuzzleEvalResult;
+  evaluate: (
+    world: PuzzleWorldRef,
+    rt: PuzzleRuntime,
+    puzzle: PuzzleDefinition,
+    advanceTimers: boolean
+  ) => PuzzleEvalResult;
 }
 
 // ---- Zero-allocation spatial & fluid measurement helpers ----
@@ -111,14 +116,18 @@ export function measureZoneMeanField(
   zr: number
 ): number {
   const r2 = zr * zr;
+  const minI = Math.max(0, Math.floor((zx - zr) / fluid.cellW - 0.5));
+  const maxI = Math.min(fluid.cols - 1, Math.ceil((zx + zr) / fluid.cellW - 0.5));
+  const minJ = Math.max(0, Math.floor((zy - zr) / fluid.cellH - 0.5));
+  const maxJ = Math.min(fluid.rows - 1, Math.ceil((zy + zr) / fluid.cellH - 0.5));
   let sum = 0;
   let samples = 0;
-  for (let j = 0; j < fluid.rows; j++) {
+  for (let j = minJ; j <= maxJ; j++) {
     const wy = (j + 0.5) * fluid.cellH;
     const dy = wy - zy;
     if (dy * dy > r2) continue;
     const rowOff = j * fluid.cols;
-    for (let i = 0; i < fluid.cols; i++) {
+    for (let i = minI; i <= maxI; i++) {
       const wx = (i + 0.5) * fluid.cellW;
       const dx = wx - zx;
       if (dx * dx + dy * dy <= r2 && !fluid.solid[rowOff + i]) {
@@ -163,15 +172,29 @@ export function hasCarvedPassageAtX(
   return bestRun >= minGapRows;
 }
 
-function advanceSustain(rt: PuzzleRuntime, key: string, active: boolean, targetTicks: number): number {
+function advanceSustain(
+  rt: PuzzleRuntime,
+  key: string,
+  active: boolean,
+  targetTicks: number,
+  advanceTimers: boolean
+): number {
   const cur = rt.sustainTicks[key] ?? 0;
+  if (!advanceTimers) return cur;
   const next = active ? Math.min(targetTicks, cur + 1) : Math.max(0, cur - 2);
   rt.sustainTicks[key] = next;
   return next;
 }
 
-function advanceCumulative(rt: PuzzleRuntime, key: string, active: boolean, targetTicks: number): number {
+function advanceCumulative(
+  rt: PuzzleRuntime,
+  key: string,
+  active: boolean,
+  targetTicks: number,
+  advanceTimers: boolean
+): number {
   const cur = rt.sustainTicks[key] ?? 0;
+  if (!advanceTimers) return cur;
   const next = active ? Math.min(targetTicks, cur + 1) : cur;
   rt.sustainTicks[key] = next;
   return next;
@@ -227,12 +250,12 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.seedNutrientBloom(1220, 450, 1.5, 200);
       w.spawnArchetype('grazer', 350, 450, 18, 135);
     },
-    evaluate: (world, rt) => {
-      const z = PUZZLES[0].zones[0];
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const z = puzzle.zones[0];
       const inside = countCreaturesInZone(world.creatures, z.x, z.y, z.radius);
       const goal = 8;
       const holdGoal = 45;
-      const held = advanceSustain(rt, 'sanctuary', inside >= goal, holdGoal);
+      const held = advanceSustain(rt, 'sanctuary', inside >= goal, holdGoal, advanceTimers);
       const countFrac = clamp(inside / goal, 0, 1);
       const holdFrac = held / holdGoal;
       const combined = inside >= goal ? 0.65 + holdFrac * 0.35 : countFrac * 0.65;
@@ -312,13 +335,13 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.seedNutrientBloom(1180, 450, 1.5, 220);
       w.spawnArchetype('grazer', 460, 450, 18, 125);
     },
-    evaluate: (world, rt) => {
-      const z = PUZZLES[1].zones[0];
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const z = puzzle.zones[0];
       const breached = hasCarvedPassageAtX(world.fluid, 760, 3);
       const inside = countCreaturesInZone(world.creatures, z.x, z.y, z.radius);
       const goal = 7;
       const holdGoal = 45;
-      const held = advanceSustain(rt, 'lagoon', breached && inside >= goal, holdGoal);
+      const held = advanceSustain(rt, 'lagoon', breached && inside >= goal, holdGoal, advanceTimers);
       const doneMigrate = held >= holdGoal;
       const migFrac = inside >= goal && breached ? 0.65 + (held / holdGoal) * 0.35 : clamp(inside / goal, 0, 1) * 0.65;
 
@@ -401,8 +424,8 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.setUniformNutrients(0.14);
       w.spawnColdThermophiles(800, 465, 18, 130);
     },
-    evaluate: (world, rt) => {
-      const z = PUZZLES[2].zones[0];
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const z = puzzle.zones[0];
       const meanT = measureZoneMeanField(world.fluid, world.fluid.temp, z.x, z.y, z.radius);
       const curC = Math.round(4 + meanT * 44);
       const targetTemp = 0.36; // ~20 C
@@ -410,7 +433,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       const aliveGoal = 12;
       const holdGoal = 60;
       const warmOk = meanT >= targetTemp;
-      const held = advanceSustain(rt, 'warm', warmOk && alive >= aliveGoal, holdGoal);
+      const held = advanceSustain(rt, 'warm', warmOk && alive >= aliveGoal, holdGoal, advanceTimers);
       const doneWarm = held >= holdGoal;
       const tempFrac = clamp((meanT - 0.08) / (targetTemp - 0.08), 0, 1);
       const prog = warmOk ? 0.65 + (held / holdGoal) * 0.35 : tempFrac * 0.65;
@@ -499,8 +522,8 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.spawnArchetype('grazer', 330, 450, 18, 140);
       w.spawnArchetype('predator', 980, 450, 12, 130);
     },
-    evaluate: (world, rt) => {
-      const z = PUZZLES[3].zones[0];
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const z = puzzle.zones[0];
       const predsInside = countCreaturesInZone(
         world.creatures,
         z.x,
@@ -515,7 +538,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       const grazerGoal = 12;
       const holdGoal = 360; // 12s safe containment
       const safeNow = predsInside === 0 && grazersAlive >= grazerGoal;
-      const held = advanceCumulative(rt, 'safe-nursery', safeNow, holdGoal);
+      const held = advanceCumulative(rt, 'safe-nursery', safeNow, holdGoal, advanceTimers);
       const done = held >= holdGoal;
 
       return {
@@ -603,8 +626,8 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.seedNutrientBloom(460, 450, 2.2, 220);
       w.spawnArchetype('pteropod', 1120, 450, 14, 145);
     },
-    evaluate: (world, rt) => {
-      const z = PUZZLES[4].zones[0];
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const z = puzzle.zones[0];
       const meanN = measureZoneMeanField(world.fluid, world.fluid.nutrients, z.x, z.y, z.radius);
       const pct = Math.round(meanN * 100);
       const targetN = 0.34;
@@ -612,7 +635,7 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       const aliveGoal = 8;
       const holdGoal = 45;
       const richOk = meanN >= targetN;
-      const held = advanceSustain(rt, 'siphon', richOk && alive >= aliveGoal, holdGoal);
+      const held = advanceSustain(rt, 'siphon', richOk && alive >= aliveGoal, holdGoal, advanceTimers);
       const doneSiphon = held >= holdGoal;
       const baseFrac = clamp((meanN - 0.04) / (targetN - 0.04), 0, 1);
       const prog = richOk ? 0.65 + (held / holdGoal) * 0.35 : baseFrac * 0.65;
@@ -712,8 +735,8 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.seedNutrientBloom(cx, cy, 1.3, 200);
       w.spawnWoundedPredators(cx, cy, 6, 130);
     },
-    evaluate: (world, _rt) => {
-      const z = PUZZLES[5].zones[0];
+    evaluate: (world, _rt, puzzle, _advanceTimers) => {
+      const z = puzzle.zones[0];
       let totalCleanings = 0;
       let healedPredators = 0;
       let totalPredators = 0;
@@ -805,8 +828,8 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.spawnArchetype('medusa', 800, 450, 8, 175);
       w.spawnArchetype('pteropod', 800, 450, 8, 185);
     },
-    evaluate: (world, _rt) => {
-      const z = PUZZLES[6].zones[0];
+    evaluate: (world, _rt, puzzle, _advanceTimers) => {
+      const z = puzzle.zones[0];
       const solid = countSolidCells(world.fluid);
       const solidGoal = 24;
       const echoes = world.totalReefEchoes;
@@ -890,8 +913,8 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       w.seedNutrientBloom(1080, 450, 1.5, 220);
       w.spawnSingleCladeFounders('filter', 800, 450, 28, 250);
     },
-    evaluate: (world, _rt) => {
-      const z = PUZZLES[7].zones[0];
+    evaluate: (world, _rt, puzzle, _advanceTimers) => {
+      const z = puzzle.zones[0];
       const spp = world.getLivingSpeciesCount();
       const sppGoal = 5;
       const gen = world.maxGeneration;
@@ -998,7 +1021,7 @@ export function consumePuzzleTool(
   }
 }
 
-/** Refund 1 charge when a player removes a previously placed jet or vent during a trial. */
+/** Refund 1 charge and action when a player removes a previously placed jet or vent during a trial. */
 export function refundPuzzleTool(
   puzzle: PuzzleDefinition,
   rt: PuzzleRuntime,
@@ -1010,6 +1033,7 @@ export function refundPuzzleTool(
     const cur = rt.toolCharges[tool] ?? 0;
     if (cur < maxLim) {
       rt.toolCharges[tool] = cur + 1;
+      rt.actionsUsed = Math.max(0, rt.actionsUsed - 1);
     }
   }
 }
@@ -1025,25 +1049,45 @@ export function computePuzzleStars(
   return stars;
 }
 
-export interface PuzzleStepOutcome {
-  packet: PuzzleStatePacket;
+export interface PuzzleStepOutcome<TPacket extends PuzzleStatePacket | null = PuzzleStatePacket> {
+  packet: TPacket;
   newlyCompletedObjective: boolean;
   justWon: boolean;
   justFailed: boolean;
 }
 
-/** Evaluate live puzzle state for one simulation tick and synthesize the UI/renderer packet. */
+/**
+ * Evaluate live puzzle state and optionally advance sustain timers / transitions and build the UI packet.
+ * Pass `advanceTimers = false` for pure UI/readout refreshes outside `world.step()`.
+ */
 export function evaluatePuzzleStep(
   world: PuzzleWorldRef,
   puzzle: PuzzleDefinition,
-  rt: PuzzleRuntime
-): PuzzleStepOutcome {
-  const evalRes = puzzle.evaluate(world, rt);
+  rt: PuzzleRuntime,
+  advanceTimers?: boolean,
+  buildPacket?: true
+): PuzzleStepOutcome<PuzzleStatePacket>;
+export function evaluatePuzzleStep(
+  world: PuzzleWorldRef,
+  puzzle: PuzzleDefinition,
+  rt: PuzzleRuntime,
+  advanceTimers: boolean,
+  buildPacket: boolean
+): PuzzleStepOutcome<PuzzleStatePacket | null>;
+export function evaluatePuzzleStep(
+  world: PuzzleWorldRef,
+  puzzle: PuzzleDefinition,
+  rt: PuzzleRuntime,
+  advanceTimers = true,
+  buildPacket = true
+): PuzzleStepOutcome<PuzzleStatePacket | null> {
+  const shouldAdvanceTimers = advanceTimers && rt.status === 'playing';
+  const evalRes = puzzle.evaluate(world, rt, puzzle, shouldAdvanceTimers);
   let newlyCompletedObjective = false;
   let justWon = false;
   let justFailed = false;
 
-  if (rt.status === 'playing') {
+  if (shouldAdvanceTimers) {
     for (let i = 0; i < evalRes.objectives.length; i++) {
       const obj = evalRes.objectives[i];
       if (obj.satisfied && !rt.completedObjIds.has(obj.id)) {
@@ -1068,31 +1112,33 @@ export function evaluatePuzzleStep(
     }
   }
 
-  const idx = getPuzzleIndex(puzzle.id);
-  const packet: PuzzleStatePacket = {
-    puzzleId: puzzle.id,
-    runId: rt.runId,
-    index: idx,
-    totalPuzzles: PUZZLES.length,
-    title: puzzle.title,
-    subtitle: puzzle.subtitle,
-    hint: puzzle.hint,
-    status: rt.status,
-    failReason: rt.failReason,
-    tick: rt.wonTick ?? world.tick,
-    timeLimitTicks: puzzle.timeLimitTicks,
-    parTicks: puzzle.parTicks,
-    parActions: puzzle.parActions,
-    actionsUsed: rt.actionsUsed,
-    starsEarned: rt.starsEarned,
-    allowedTools: puzzle.allowedTools.slice(),
-    allowSonar: puzzle.allowSonar,
-    allowFastJump: puzzle.allowFastJump,
-    toolCharges: { ...rt.toolCharges },
-    objectives: evalRes.objectives,
-    zones: evalRes.zones,
-    recommendedMode: puzzle.recommendedMode,
-  };
+  const shouldBuildPacket = buildPacket || justWon || justFailed;
+  const packet: PuzzleStatePacket | null = shouldBuildPacket
+    ? {
+        puzzleId: puzzle.id,
+        runId: rt.runId,
+        index: getPuzzleIndex(puzzle.id),
+        totalPuzzles: PUZZLES.length,
+        title: puzzle.title,
+        subtitle: puzzle.subtitle,
+        hint: puzzle.hint,
+        status: rt.status,
+        failReason: rt.failReason,
+        tick: rt.wonTick ?? world.tick,
+        timeLimitTicks: puzzle.timeLimitTicks,
+        parTicks: puzzle.parTicks,
+        parActions: puzzle.parActions,
+        actionsUsed: rt.actionsUsed,
+        starsEarned: rt.starsEarned,
+        allowedTools: puzzle.allowedTools.slice(),
+        allowSonar: puzzle.allowSonar,
+        allowFastJump: puzzle.allowFastJump,
+        toolCharges: { ...rt.toolCharges },
+        objectives: evalRes.objectives,
+        zones: evalRes.zones,
+        recommendedMode: puzzle.recommendedMode,
+      }
+    : null;
 
   return { packet, newlyCompletedObjective, justWon, justFailed };
 }

@@ -85,32 +85,35 @@ workerSelf.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
       let stepsRan = 0;
       const t0 = performance.now();
       if (jumpingRemaining > 0) {
+        const wasPlaying = world.puzzleRuntime?.status === 'playing';
         const chunk = Math.min(28, jumpingRemaining);
         const startTick = world.tick;
         world.stepMany(chunk);
         const actualSteps = world.tick - startTick;
-        jumpingRemaining =
-          world.puzzleRuntime && world.puzzleRuntime.status !== 'playing'
-            ? 0
-            : Math.max(0, jumpingRemaining - chunk);
-        stepsRan = Math.max(1, actualSteps);
+        const endedTrial =
+          wasPlaying && world.puzzleRuntime !== null && world.puzzleRuntime.status !== 'playing';
+        jumpingRemaining = endedTrial ? 0 : Math.max(0, jumpingRemaining - chunk);
+        stepsRan = actualSteps;
         if (!world.activePuzzle) {
           world.drainEvents();
         }
         if (jumpingRemaining <= 0) {
           forceObs = true;
-          if (!world.puzzleRuntime || world.puzzleRuntime.status === 'playing') {
+          if (!endedTrial) {
             toastMessage = `Advanced to generation ${world.maxGeneration}`;
           }
         }
       } else if (msg.steps > 0) {
+        const wasPlaying = world.puzzleRuntime?.status === 'playing';
+        let ran = 0;
         for (let s = 0; s < msg.steps; s++) {
           world.step();
-          if (world.puzzleRuntime && world.puzzleRuntime.status !== 'playing') {
+          ran++;
+          if (wasPlaying && world.puzzleRuntime && world.puzzleRuntime.status !== 'playing') {
             break;
           }
         }
-        stepsRan = msg.steps;
+        stepsRan = ran;
       }
       const elapsed = performance.now() - t0;
       if (stepsRan > 0) {
