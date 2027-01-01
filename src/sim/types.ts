@@ -137,6 +137,9 @@ export interface Creature {
   symbiontRole: 'none' | 'cleaner' | 'host';
   symbiosisGlow: number;
   symbiosisCount: number;
+  acousticCooldown: number;
+  acousticGlow: number;
+  acousticState: 'none' | 'ping' | 'chorus' | 'alert';
 
   /** Live neural state buffers for simulation + real-time Inspector visualization */
   brainState: Float32Array;
@@ -287,6 +290,8 @@ export interface WorldConfig {
   currentProfile: CurrentProfile;
 }
 
+export type AcousticKind = 'click' | 'chirp' | 'song' | 'alarm' | 'echo';
+
 export interface SimEvent {
   type:
     | 'birth'
@@ -297,11 +302,14 @@ export interface SimEvent {
     | 'medusa'
     | 'courtship'
     | 'symbiosis'
+    | 'acoustic'
     | 'ecology';
   x: number;
   y: number;
   hue: number;
   intensity: number;
+  acousticKind?: AcousticKind;
+  freqHz?: number;
 }
 
 export type ReefTemplateId = 'atoll' | 'venturi' | 'archipelago' | 'clear-reefs';

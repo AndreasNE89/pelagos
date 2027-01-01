@@ -267,6 +267,9 @@ export class PelagosApp {
         this.observatory.markLabDirty();
         this.sim.restoreEpoch(epochIndex);
       },
+      onSonarPing: () => {
+        this.emitSonarPing(this.camera.x, this.camera.y);
+      },
     });
 
     this.buildChrome(mount);
@@ -453,6 +456,11 @@ export class PelagosApp {
     document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mode === mode);
     });
+  }
+
+  private emitSonarPing(wx: number, wy: number): void {
+    this.sim.sonarPing(wx, wy);
+    this.showToast('Emitted active sonar ping');
   }
 
   private toggleTrails(): void {
@@ -741,7 +749,7 @@ export class PelagosApp {
             <div class="guide-row"><kbd>1 – 8</kbd><span>Switch wet-lab tools (Reef stamps in 4)</span></div>
             <div class="guide-row"><kbd>Space</kbd><span>Pause or resume time</span></div>
             <div class="guide-row"><kbd>T</kbd><span>Bioluminescent motion ribbons</span></div>
-            <div class="guide-row"><kbd>M</kbd><span>Spatial underwater hydrophone</span></div>
+            <div class="guide-row"><kbd>M / E</kbd><span>Hydrophone audio / sonar ping</span></div>
             <div class="guide-row"><kbd>O</kbd><span>Observatory, Fossils &amp; Time Machine</span></div>
             <div class="guide-row"><kbd>P / V</kbd><span>Capture PNG plate / WebM clip</span></div>
             <div class="guide-row"><kbd>R / ?</kbd><span>Restart scenario / toggle guide</span></div>
@@ -1050,6 +1058,8 @@ export class PelagosApp {
         }
       } else if (key === 'm') {
         this.toggleAudio();
+      } else if (key === 'e') {
+        this.emitSonarPing(this.camera.x, this.camera.y);
       } else if (key === 'f' && this.selectedCreatureId !== null) {
         this.followSelected = !this.followSelected;
         this.inspector.setFollowState(this.followSelected);

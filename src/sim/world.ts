@@ -26,6 +26,17 @@ import {
   WorldRecordEntry,
   WorldSnapshotV1,
 } from './types';
+import {
+  AcousticEchoEmission,
+  AcousticSenseOut,
+  AcousticTelemetry,
+  AcousticWave,
+  clearAcousticPool,
+  createAcousticPool,
+  deriveCallSignature,
+  senseAcousticWaves,
+  stepAcousticWave,
+} from './acoustics';
 import { CreatureFluidEnv, FluidField, Vec2Out } from './fluid';
 import { PRNG, clamp, wrapAngle } from './prng';
 import { stepBrain } from './brain';
@@ -91,6 +102,7 @@ export class PelagosWorld {
   vents: HydrothermalVent[] = [];
   jets: CurrentJet[] = [];
   pulses: VisualPulse[] = [];
+  acousticWaves: AcousticWave[] = createAcousticPool();
   telemetry: TelemetryPoint[] = [];
   epochHistory: EpochKeyframe[] = [];
   completedChallengeIds: Set<string> = new Set();
@@ -101,6 +113,15 @@ export class PelagosWorld {
   private nextCreatureId = 1;
   private nextVentId = 1;
   private nextJetId = 1;
+  private acousticWriteIdx = 0;
+  private acousticCallsInBucket = 0;
+  private acousticEchoesInBucket = 0;
+  private acousticBucketIdx = 0;
+  private acousticBucketsFilled = 0;
+  private acousticCallsBuckets = new Float32Array(60);
+  private acousticEchoesBuckets = new Float32Array(60);
+  private lastAcousticEventTick = -999;
+  private lastEchoEventTick = -999;
   private lastEpochCaptureTick = -9999;
   private suppressEpochAutoCapture = false;
   private foodWebEdges = new Map<
@@ -121,6 +142,21 @@ export class PelagosWorld {
   // Reusable scratch objects to keep GC silent inside hot loops
   private tmpVel: Vec2Out = { x: 0, y: 0 };
   private tmpRepulse: Vec2Out = { x: 0, y: 0 };
+  private tmpAcoustic: AcousticSenseOut = {
+    preyLeft: 0,
+    preyRight: 0,
+    threatLeft: 0,
+    threatRight: 0,
+    chorus: 0,
+    echoAvoidX: 0,
+    echoAvoidY: 0,
+    heardEcho: false,
+    heardChorus: false,
+    heardThreatPing: false,
+  };
+  private readonly handleAcousticEcho = (echo: AcousticEchoEmission): void => {
+    this.spawnAcousticEcho(echo);
+  };
   private tmpEnv: CreatureFluidEnv = {
     vx: 0,
     vy: 0,
@@ -182,6 +218,7 @@ export class PelagosWorld {
     this.vents = [];
     this.jets = [];
     this.pulses = [];
+    this.resetAcoustics();
     this.telemetry = [];
     this.epochHistory = [];
     this.completedChallengeIds.clear();
@@ -621,6 +658,7 @@ export class PelagosWorld {
     this.creatures = [];
     this.detritus = [];
     this.pulses = [];
+    this.resetAcoustics();
     this.telemetry = [];
     this.foodWebEdges.clear();
     if (!preserveEpochHistory) {
@@ -894,6 +932,9 @@ export class PelagosWorld {
     // 2b. Advect physical drifting organic detritus / phytoplankton motes
     this.stepDetritus(dt);
 
+    // 2c. Propagate bioacoustic wavefronts & compute basalt reef sonar echoes
+    this.stepAcoustics(dt);
+
     // 3. Rebuild spatial hash grid for fast perception, predation, and mating
     this.rebuildSpatialGrid();
 
@@ -978,8 +1019,179 @@ export class PelagosWorld {
 
     // 9. Periodic telemetry snapshot (every 30 ticks = 1 simulated second)
     if (this.tick % 30 === 0) {
+      this.rollAcousticBuckets();
       this.recordTelemetry();
     }
+  }
+
+  private resetAcoustics(): void {
+    clearAcousticPool(this.acousticWaves);
+    this.acousticWriteIdx = 0;
+    this.acousticCallsInBucket = 0;
+    this.acousticEchoesInBucket = 0;
+    this.acousticBucketIdx = 0;
+    this.acousticBucketsFilled = 0;
+    this.acousticCallsBuckets.fill(0);
+    this.acousticEchoesBuckets.fill(0);
+    this.lastAcousticEventTick = -999;
+    this.lastEchoEventTick = -999;
+  }
+
+  private rollAcousticBuckets(): void {
+    this.acousticCallsBuckets[this.acousticBucketIdx] = this.acousticCallsInBucket;
+    this.acousticEchoesBuckets[this.acousticBucketIdx] = this.acousticEchoesInBucket;
+    this.acousticCallsInBucket = 0;
+    this.acousticEchoesInBucket = 0;
+    this.acousticBucketIdx = (this.acousticBucketIdx + 1) % 60;
+    if (this.acousticBucketsFilled < 60) this.acousticBucketsFilled++;
+  }
+
+  private allocAcousticSlot(): AcousticWave {
+    const w = this.acousticWaves[this.acousticWriteIdx];
+    this.acousticWriteIdx = (this.acousticWriteIdx + 1) % this.acousticWaves.length;
+    return w;
+  }
+
+  private spawnAcousticEcho(echo: AcousticEchoEmission): void {
+    const w = this.allocAcousticSlot();
+    w.active = true;
+    w.x = echo.x;
+    w.y = echo.y;
+    w.radius = 6;
+    w.maxRadius = echo.maxRadius;
+    w.speed = echo.speed;
+    w.angle = echo.angle;
+    w.arcHalf = 1.15;
+    w.kind = 'echo';
+    w.sourceId = echo.sourceId;
+    w.sourceSpeciesId = echo.sourceSpeciesId;
+    w.sourceTrophic = 0;
+    w.hue = echo.hue;
+    w.freqHz = echo.freqHz;
+    w.alpha = echo.alpha;
+    w.reflectedMask = 0x3f;
+    this.acousticEchoesInBucket++;
+
+    if (this.tick - this.lastEchoEventTick >= 16) {
+      this.lastEchoEventTick = this.tick;
+      this.pendingEvents.push({
+        type: 'acoustic',
+        x: echo.x,
+        y: echo.y,
+        hue: echo.hue,
+        intensity: clamp(echo.alpha * 1.1, 0.2, 0.7),
+        acousticKind: 'echo',
+        freqHz: echo.freqHz,
+      });
+    }
+  }
+
+  private emitCreatureCall(c: Creature, stressed: boolean): void {
+    const g = c.genome;
+    const sig = deriveCallSignature(g, stressed);
+    const w = this.allocAcousticSlot();
+    w.active = true;
+    w.x = c.x;
+    w.y = c.y;
+    w.radius = Math.max(8, 7 * g.bodyScale);
+    w.maxRadius = sig.maxRadius;
+    w.speed = sig.speed;
+    w.angle = c.angle;
+    w.arcHalf = sig.arcHalf;
+    w.kind = sig.kind;
+    w.sourceId = c.id;
+    w.sourceSpeciesId = c.speciesId;
+    w.sourceTrophic = g.trophic;
+    w.hue = stressed ? 24 : g.hue;
+    w.freqHz = sig.freqHz;
+    w.alpha = 0.86;
+    w.reflectedMask = 0;
+
+    c.acousticCooldown = sig.cooldownSec * this.rng.range(0.88, 1.32);
+    c.acousticGlow = 1;
+    c.acousticState = stressed ? 'alert' : 'ping';
+    if (sig.kind !== 'click') {
+      c.biolumFlash = Math.min(1, Math.max(c.biolumFlash, 0.42 + g.photophore * 0.22));
+    }
+    this.acousticCallsInBucket++;
+
+    const minSpacing = sig.kind === 'song' ? 18 : sig.kind === 'click' ? 9 : 14;
+    if (this.tick - this.lastAcousticEventTick >= minSpacing) {
+      this.lastAcousticEventTick = this.tick;
+      this.pendingEvents.push({
+        type: 'acoustic',
+        x: c.x,
+        y: c.y,
+        hue: w.hue,
+        intensity: stressed ? 0.82 : 0.62,
+        acousticKind: sig.kind,
+        freqHz: sig.freqHz,
+      });
+    }
+  }
+
+  /** Emit a user-triggered active hydrophone sonar ping that reflects physically off basalt reefs. */
+  sonarPing(x: number, y: number): boolean {
+    const px = clamp(x, 24, WORLD_WIDTH - 24);
+    const py = clamp(y, 24, WORLD_HEIGHT - 24);
+    const w = this.allocAcousticSlot();
+    w.active = true;
+    w.x = px;
+    w.y = py;
+    w.radius = 10;
+    w.maxRadius = 460;
+    w.speed = 320;
+    w.angle = 0;
+    w.arcHalf = Math.PI;
+    w.kind = 'click';
+    w.sourceId = -999;
+    w.sourceSpeciesId = -999;
+    w.sourceTrophic = 0.3;
+    w.hue = 186;
+    w.freqHz = 960;
+    w.alpha = 0.96;
+    w.reflectedMask = 0;
+    this.acousticCallsInBucket++;
+    this.lastAcousticEventTick = this.tick;
+    this.pendingEvents.push({
+      type: 'acoustic',
+      x: px,
+      y: py,
+      hue: 186,
+      intensity: 0.95,
+      acousticKind: 'click',
+      freqHz: 960,
+    });
+    return true;
+  }
+
+  private stepAcoustics(dt: number): void {
+    const waves = this.acousticWaves;
+    for (let i = 0; i < waves.length; i++) {
+      if (waves[i].active) {
+        stepAcousticWave(waves[i], dt, this.fluid, this.handleAcousticEcho);
+      }
+    }
+  }
+
+  getAcousticTelemetry(): AcousticTelemetry {
+    let activeWaves = 0;
+    for (let i = 0; i < this.acousticWaves.length; i++) {
+      if (this.acousticWaves[i].active) activeWaves++;
+    }
+    let callSum = this.acousticCallsInBucket;
+    let echoSum = this.acousticEchoesInBucket;
+    for (let i = 0; i < this.acousticBucketsFilled; i++) {
+      callSum += this.acousticCallsBuckets[i];
+      echoSum += this.acousticEchoesBuckets[i];
+    }
+    const elapsedSec = Math.max(2, this.acousticBucketsFilled + (this.tick % 30) / 30);
+    const scale = 60 / Math.min(60, elapsedSec);
+    return {
+      callsPerMin: Math.round(callSum * scale),
+      echoesPerMin: Math.round(echoSum * scale),
+      activeWaves,
+    };
   }
 
   private stepVents(dt: number): void {
@@ -1079,6 +1291,13 @@ export class PelagosWorld {
       if (c.symbiosisGlow <= 0.02) {
         c.symbiontPartnerId = null;
         c.symbiontRole = 'none';
+      }
+    }
+    if (c.acousticCooldown > 0) c.acousticCooldown = Math.max(0, c.acousticCooldown - dt);
+    if (c.acousticGlow > 0) {
+      c.acousticGlow = Math.max(0, c.acousticGlow - dt * 0.95);
+      if (c.acousticGlow <= 0.02) {
+        c.acousticState = 'none';
       }
     }
     const prevCourtshipTarget = c.courtshipTargetId;
@@ -1272,6 +1491,31 @@ export class PelagosWorld {
       }
     }
 
+    // 2b. Bioacoustic wavefront sensing: echolocation prey bearings, early threat warnings,
+    // conspecific acoustic-bioluminescent choruses, and basalt-reef echo avoidance.
+    senseAcousticWaves(c, this.acousticWaves, this.tmpAcoustic);
+    const ac = this.tmpAcoustic;
+    if (ac.preyLeft > leftFood) leftFood = ac.preyLeft;
+    if (ac.preyRight > rightFood) rightFood = ac.preyRight;
+    if (ac.threatLeft > leftThreat) leftThreat = ac.threatLeft;
+    if (ac.threatRight > rightThreat) rightThreat = ac.threatRight;
+    if (ac.heardEcho) {
+      sepX += ac.echoAvoidX * 42;
+      sepY += ac.echoAvoidY * 42;
+    }
+    if (ac.heardChorus) {
+      c.biolumFlash = Math.min(1, c.biolumFlash + ac.chorus * 0.28);
+      c.courtshipGlow = Math.min(1, c.courtshipGlow + ac.chorus * 0.16);
+      if (c.acousticState !== 'alert') {
+        c.acousticState = 'chorus';
+        c.acousticGlow = Math.max(c.acousticGlow, 0.58);
+      }
+    }
+    if (ac.heardThreatPing) {
+      c.acousticState = 'alert';
+      c.acousticGlow = Math.max(c.acousticGlow, 0.65);
+    }
+
     c.visionLeftFood = leftFood;
     c.visionRightFood = rightFood;
     c.visionLeftThreat = leftThreat;
@@ -1437,6 +1681,24 @@ export class PelagosWorld {
     );
     if (nextCourtshipTarget !== null && this.tick % 4 === (c.id & 3)) {
       this.fluid.addPheromoneA(c.x, c.y, 0.09, 18);
+    }
+
+    // Emergent vocalization: alarm pings, predator sonar clicks, schooling chirps & pelagic medusa songs
+    if (c.acousticCooldown <= 0 && !this.fluid.isSolidWorld(c.x, c.y)) {
+      if (threatMag > 0.42 && this.rng.chance(0.32)) {
+        this.emitCreatureCall(c, true);
+      } else if (isPredatory && (leftFood + rightFood > 0.08 || this.rng.chance(0.09))) {
+        this.emitCreatureCall(c, false);
+      } else if (
+        (schoolCount > 0 || nextCourtshipTarget !== null || ac.heardChorus) &&
+        this.rng.chance(0.11)
+      ) {
+        this.emitCreatureCall(c, false);
+      } else if (g.bodyPlan >= 0.56 && g.bodyScale >= 1.02 && this.rng.chance(0.12)) {
+        this.emitCreatureCall(c, false);
+      } else {
+        c.acousticCooldown = this.rng.range(1.1, 2.4);
+      }
     }
 
     // Advance CPG oscillator phase
@@ -1875,6 +2137,9 @@ export class PelagosWorld {
       symbiontRole: 'none',
       symbiosisGlow: 0,
       symbiosisCount: 0,
+      acousticCooldown: this.rng.range(0.6, 3.8),
+      acousticGlow: 0,
+      acousticState: 'none',
       brainState: new Float32Array(genome.brain.hiddenCount),
       lastInputs: new Float32Array(BRAIN_INPUTS),
       lastOutputs: new Float32Array(BRAIN_OUTPUTS),

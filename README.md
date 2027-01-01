@@ -13,7 +13,7 @@ A real-time fluid-coupled artificial life and evolutionary darkfield microscope.
 - **Open-Ended Evolution, Fossil Museum, Time Machine & Lab Milestones (`src/sim/genome.ts`, `src/sim/taxonomy.ts`, `src/sim/ecology.ts`, `src/sim/challenges.ts`, `src/ui/genomeLab.ts`)**: Sexual recombination and asexual mitosis, morphological and structural neural mutations, continuous speciation with morphology-grounded Latin binomials, live phylogenetic cladogram with interactive Fossil Record Monograph and DNA revival, **Biosphere Time Machine** epoch scrubbing & alternate-timeline branching, live **Active Food-Web and Mutualism** tracker, macro-ecological event detector, four **Evolutionary Lab Milestones**, interactive 60 FPS Genome Sculptor, Specimen Jar with two-parent Genetic Splicer, portable `PLG1:` DNA codes, living World Records, and full `.json` biosphere export/import.
 - **Nine Handcrafted Wet-Lab Scenarios (`src/sim/scenarios.ts`)**: *Tidepool Dawn*, *Medusa Drift*, *Darwin's Labyrinth*, *Allopatric Divide*, *Abyssal Vents*, *Predator Crucible*, *Vortex Reef*, *Tidal Siphon*, and *Thermal Archipelago*.
 - **WebGL2 Optical Microscopy, Plate & Video Clip Capture (`src/render/webglFluid.ts`, `src/render/plateCapture.ts`, `src/render/clipRecorder.ts`)**: Four real-time optical imaging modes (*Darkfield* with depth-stratified solar shafts, chromatic caustic dispersion, and vent shimmer; *Fluorescence*; *Flow*; *Thermal*), optional bioluminescent motion trails, one-click darkfield monograph PNG plate export, and browser-native `.webm` microscope clip recording.
-- **Spatial Procedural Hydrophone Audio (`src/audio/hydrophone.ts`)**: Web Audio synthesis with camera-relative stereo panning and zoom focus, warm hydrothermal vent simmer, 4-tap Feedback Delay Network abyssal reverb, live dock oscilloscope, fluid ambience, mitosis/courtship/speciation/ecology harmonics, medusa jet pulses, and specimen neural sonification.
+- **Bioacoustics & Spatial Procedural Hydrophone Audio (`src/sim/acoustics.ts`, `src/audio/hydrophone.ts`)**: Emergent morphology-derived predator echolocation clicks, schooling contact chirps, deep medusa songs, and alarm pings propagate as physical wavefronts that reflect off basalt reefs into calcite-silver echoes, coupling to organism evasion, eavesdropping, choruses, and wall avoidance — paired with camera-relative Web Audio synthesis, hydrothermal vent simmer, 4-tap FDN abyssal reverb, live dock oscilloscope, and active sonar pings (`E`).
 
 ## Run Locally
 
@@ -41,5 +41,5 @@ npm run build
 - `T`: Toggle bioluminescent motion ribbons
 - `P` / `V`: Capture darkfield PNG plate / record WebM microscope clip
 - `O`: Toggle Evolutionary Observatory & Fossil Museum drawer
-- `M`: Toggle spatial Hydrophone audio
+- `M` / `E`: Toggle spatial Hydrophone audio / emit active sonar ping
 - `R` / `?`: Restart current scenario / open Field Guide

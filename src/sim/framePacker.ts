@@ -1,6 +1,12 @@
 import { FluidField } from './fluid';
 import { PelagosWorld } from './world';
 import {
+  ACOUSTIC_STRIDE,
+  AcousticTelemetry,
+  MAX_ACOUSTIC_WAVES,
+  acousticKindToCode,
+} from './acoustics';
+import {
   ArchetypeId,
   ChallengeStatus,
   Clade,
@@ -57,6 +63,7 @@ export interface FrameBuffers {
   segments: Float32Array;
   trails: Float32Array;
   detritus: Float32Array;
+  acoustics: Float32Array;
 }
 
 export function createFrameBuffers(cols = FLUID_COLS, rows = FLUID_ROWS): FrameBuffers {
@@ -69,6 +76,7 @@ export function createFrameBuffers(cols = FLUID_COLS, rows = FLUID_ROWS): FrameB
     segments: new Float32Array(MAX_RENDER_CREATURES * MAX_RENDER_SEGMENTS * SEGMENT_STRIDE),
     trails: new Float32Array(MAX_RENDER_CREATURES * TRAIL_STRIDE),
     detritus: new Float32Array(MAX_RENDER_DETRITUS * DETRITUS_STRIDE),
+    acoustics: new Float32Array(MAX_ACOUSTIC_WAVES * ACOUSTIC_STRIDE),
   };
 }
 
@@ -81,6 +89,7 @@ export function collectBufferTransferables(b: FrameBuffers): Transferable[] {
     b.segments.buffer,
     b.trails.buffer,
     b.detritus.buffer,
+    b.acoustics.buffer,
   ];
 }
 
@@ -96,6 +105,7 @@ export interface ObservatoryPacket {
   foodWebEdges: FoodWebEdge[];
   epochs: EpochSummary[];
   challenges: ChallengeStatus[];
+  acoustics: AcousticTelemetry;
 }
 
 export interface RenderFramePacket {
@@ -105,6 +115,7 @@ export interface RenderFramePacket {
   creatureCount: number;
   trailsPacked: boolean;
   detritusCount: number;
+  acousticCount: number;
   tick: number;
   simTime: number;
   maxGeneration: number;
@@ -244,6 +255,7 @@ export function packObservatoryPacket(world: PelagosWorld): ObservatoryPacket {
     foodWebEdges: world.getFoodWebEdges(8),
     epochs: world.getEpochSummaries(),
     challenges: world.getChallenges(),
+    acoustics: world.getAcousticTelemetry(),
   };
 }
 
@@ -365,6 +377,24 @@ export function packWorldFrame(
     dBuf[o + 5] = m.maxAge;
   }
 
+  const aPool = world.acousticWaves;
+  const aBuf = buffers.acoustics;
+  let aCount = 0;
+  for (let i = 0; i < aPool.length && aCount < MAX_ACOUSTIC_WAVES; i++) {
+    const w = aPool[i];
+    if (!w.active || w.alpha <= 0.015) continue;
+    const o = aCount * ACOUSTIC_STRIDE;
+    aBuf[o] = w.x;
+    aBuf[o + 1] = w.y;
+    aBuf[o + 2] = w.radius;
+    aBuf[o + 3] = w.angle;
+    aBuf[o + 4] = w.arcHalf;
+    aBuf[o + 5] = acousticKindToCode(w.kind);
+    aBuf[o + 6] = w.hue;
+    aBuf[o + 7] = w.alpha;
+    aCount++;
+  }
+
   const dLight = world.getDiurnalLight();
   const sunWest = world.config.sunlight * world.config.westSunlightMultiplier * dLight;
   const sunEast = world.config.sunlight * world.config.eastSunlightMultiplier * dLight;
@@ -377,6 +407,7 @@ export function packWorldFrame(
     creatureCount: cCount,
     trailsPacked: packTrails,
     detritusCount: dCount,
+    acousticCount: aCount,
     tick: world.tick,
     simTime: world.simTime,
     maxGeneration: world.maxGeneration,
@@ -418,6 +449,7 @@ export type SimCommand =
   | { type: 'jetAdd'; x: number; y: number; angle: number; strength: number; radius: number }
   | { type: 'jetRemove'; x: number; y: number; maxDist: number }
   | { type: 'mutagen'; x: number; y: number; radius: number }
+  | { type: 'sonarPing'; x: number; y: number }
   | { type: 'spawnArchetype'; archetype: ArchetypeId; x: number; y: number }
   | { type: 'spawnGenome'; genome: Genome; x: number; y: number; count: number; label?: string }
   | { type: 'cloneCreature'; id: number }

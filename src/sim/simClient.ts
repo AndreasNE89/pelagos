@@ -351,6 +351,9 @@ export class SimClient {
           forceObs: n > 0,
         };
       }
+      case 'sonarPing':
+        world.sonarPing(cmd.x, cmd.y);
+        return {};
       case 'spawnArchetype': {
         const g = createArchetypeGenome(cmd.archetype, world.rng);
         const c = world.spawnGenome(g, cmd.x, cmd.y);
@@ -557,6 +560,10 @@ export class SimClient {
 
   mutagen(x: number, y: number, radius = 125): void {
     this.enqueue({ type: 'mutagen', x, y, radius });
+  }
+
+  sonarPing(x: number, y: number): void {
+    this.enqueue({ type: 'sonarPing', x, y });
   }
 
   spawnArchetype(archetype: ArchetypeId, x: number, y: number): void {

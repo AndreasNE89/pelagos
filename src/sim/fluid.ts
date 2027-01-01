@@ -977,6 +977,10 @@ export class FluidField {
     return this.sampleBilinear(this.biofilm, wx, wy);
   }
 
+  sampleSolidDensity(wx: number, wy: number): number {
+    return this.sampleBilinear(this.solidDensity, wx, wy);
+  }
+
   /** Paint or erase circular basalt reef obstacles into the boundary mask & smooth shoreline density field. */
   setSolidDisk(wx: number, wy: number, radius: number, isSolid: boolean): void {
     const cx = this.worldToGridX(wx);

@@ -100,6 +100,10 @@ export class HydrophoneAudio {
   private lastCourtshipTime = 0;
   private lastSymbiosisTime = 0;
   private lastEcologyTime = 0;
+  private lastClickTime = 0;
+  private lastChirpTime = 0;
+  private lastSongTime = 0;
+  private lastEchoTime = 0;
 
   // Pentatonic-just harmonic ratios (D minor / Dorian pelagic scale)
   private readonly scaleHz = [146.83, 174.61, 196.0, 220.0, 261.63, 293.66, 349.23, 392.0, 440.0, 523.25];
@@ -339,6 +343,24 @@ export class HydrophoneAudio {
       } else if (ev.type === 'symbiosis' && now - this.lastSymbiosisTime > 0.85) {
         this.playSymbiosisChime(spatial.pan, spatial.gain);
         this.lastSymbiosisTime = now;
+      } else if (ev.type === 'acoustic' && ev.acousticKind) {
+        const freq = ev.freqHz ?? 440;
+        if (ev.acousticKind === 'click' && now - this.lastClickTime > 0.28) {
+          this.playSonarClick(freq, spatial.pan, spatial.gain * ev.intensity);
+          this.lastClickTime = now;
+        } else if (ev.acousticKind === 'echo' && now - this.lastEchoTime > 0.35) {
+          this.playReefEcho(freq, spatial.pan, spatial.gain * ev.intensity);
+          this.lastEchoTime = now;
+        } else if (ev.acousticKind === 'song' && now - this.lastSongTime > 2.2) {
+          this.playWhaleSong(freq, spatial.pan, spatial.gain * ev.intensity);
+          this.lastSongTime = now;
+        } else if (ev.acousticKind === 'alarm' && now - this.lastClickTime > 0.45) {
+          this.playAlarmPing(freq, spatial.pan, spatial.gain * ev.intensity);
+          this.lastClickTime = now;
+        } else if (ev.acousticKind === 'chirp' && now - this.lastChirpTime > 0.65) {
+          this.playContactChirp(freq, spatial.pan, spatial.gain * ev.intensity);
+          this.lastChirpTime = now;
+        }
       } else if (ev.type === 'birth' && now - this.lastChimeTime > 0.42) {
         this.playDropletChime(ev.hue, ev.intensity * 0.55 * spatial.gain, spatial.pan);
         this.lastChimeTime = now;
@@ -545,5 +567,132 @@ export class HydrophoneAudio {
     this.routeWetDry(g, pan);
     osc.start(now);
     osc.stop(now + 0.52);
+  }
+
+  private playSonarClick(freqHz: number, pan: number, gainScale = 1): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const f = clamp(freqHz, 600, 1800);
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(f * 1.18, now);
+    osc.frequency.exponentialRampToValueAtTime(f * 0.76, now + 0.032);
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = f;
+    bp.Q.value = 3.2;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(clamp(0.052 * gainScale, 0.008, 0.072), now + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.048);
+
+    osc.connect(bp);
+    bp.connect(g);
+    this.routeWetDry(g, pan);
+    osc.start(now);
+    osc.stop(now + 0.06);
+  }
+
+  private playContactChirp(freqHz: number, pan: number, gainScale = 1): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const f = clamp(freqHz, 280, 900);
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f * 0.9, now);
+    osc.frequency.exponentialRampToValueAtTime(f * 1.24, now + 0.095);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(clamp(0.032 * gainScale, 0.005, 0.048), now + 0.018);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+
+    osc.connect(g);
+    this.routeWetDry(g, pan);
+    osc.start(now);
+    osc.stop(now + 0.26);
+  }
+
+  private playWhaleSong(freqHz: number, pan: number, gainScale = 1): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const f = clamp(freqHz, 110, 290);
+
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f * 1.08, now);
+    osc.frequency.exponentialRampToValueAtTime(f * 0.88, now + 0.75);
+    osc.frequency.exponentialRampToValueAtTime(f * 0.96, now + 1.35);
+
+    const over = this.ctx.createOscillator();
+    over.type = 'sine';
+    over.frequency.setValueAtTime(f * 2.16, now);
+    over.frequency.exponentialRampToValueAtTime(f * 1.76, now + 0.75);
+
+    const overGain = this.ctx.createGain();
+    overGain.gain.value = 0.2;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(clamp(0.044 * gainScale, 0.008, 0.058), now + 0.26);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 1.65);
+
+    osc.connect(g);
+    over.connect(overGain);
+    overGain.connect(g);
+    this.routeWetDry(g, pan);
+    osc.start(now);
+    over.start(now);
+    osc.stop(now + 1.75);
+    over.stop(now + 1.75);
+  }
+
+  private playAlarmPing(freqHz: number, pan: number, gainScale = 1): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const f = clamp(freqHz, 580, 1500);
+    for (let p = 0; p < 2; p++) {
+      const start = now + p * 0.085;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, start);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.86, start + 0.06);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(clamp(0.036 * gainScale, 0.006, 0.05), start + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 0.075);
+
+      osc.connect(g);
+      this.routeWetDry(g, pan);
+      osc.start(start);
+      osc.stop(start + 0.09);
+    }
+  }
+
+  private playReefEcho(freqHz: number, pan: number, gainScale = 1): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const f = clamp(freqHz, 220, 2000);
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f, now);
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = Math.min(1200, f * 1.1);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(clamp(0.022 * gainScale, 0.004, 0.03), now + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+
+    osc.connect(lp);
+    lp.connect(g);
+    this.routeWetDry(g, pan);
+    osc.start(now);
+    osc.stop(now + 0.18);
   }
 }

@@ -1,4 +1,8 @@
 import {
+  ACOUSTIC_STRIDE,
+  acousticCodeToKind,
+} from '../sim/acoustics';
+import {
   CREATURE_STRIDE,
   DETRITUS_STRIDE,
   MAX_RENDER_SEGMENTS,
@@ -178,6 +182,9 @@ export class OrganismRenderer {
 
     // 3. Biological event ripples (mitosis, speciation, predation, UV mutagen, symbiosis)
     this.drawPulses(ctx, frame);
+
+    // 3a. Bioacoustic sonar clicks, contact chirps, pelagic songs & reflected reef echoes
+    this.drawAcousticWaves(ctx, frame, visMinX, visMaxX, visMinY, visMaxY);
 
     // 3b. Optional bioluminescent motion ribbon trails
     if (overlay.showTrails && frame.trailsPacked) {
@@ -665,6 +672,98 @@ export class OrganismRenderer {
         }
       }
     }
+    ctx.restore();
+  }
+
+  private drawAcousticWaves(
+    ctx: CanvasRenderingContext2D,
+    frame: RenderFramePacket,
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number
+  ): void {
+    const count = frame.acousticCount;
+    if (count <= 0) return;
+
+    const aBuf = frame.buffers.acoustics;
+    ctx.save();
+    ctx.lineCap = 'round';
+
+    for (let i = 0; i < count; i++) {
+      const o = i * ACOUSTIC_STRIDE;
+      const wx = aBuf[o];
+      const wy = aBuf[o + 1];
+      const r = aBuf[o + 2];
+      if (wx + r < minX || wx - r > maxX || wy + r < minY || wy - r > maxY) continue;
+
+      const angle = aBuf[o + 3];
+      const arcHalf = aBuf[o + 4];
+      const kind = acousticCodeToKind(aBuf[o + 5]);
+      const hue = Math.round(aBuf[o + 6]);
+      const alpha = aBuf[o + 7];
+      if (alpha <= 0.015 || r <= 2) continue;
+
+      const isFull = arcHalf >= Math.PI - 0.05;
+      const startA = isFull ? 0 : angle - arcHalf;
+      const endA = isFull ? Math.PI * 2 : angle + arcHalf;
+
+      if (kind === 'echo') {
+        // Subtle dashed calcite-silver return echo bouncing back off basalt reef faces
+        ctx.setLineDash([4, 6]);
+        ctx.strokeStyle = `rgba(218, 232, 236, ${(alpha * 0.48).toFixed(3)})`;
+        ctx.lineWidth = 0.95;
+        ctx.beginPath();
+        ctx.arc(wx, wy, r, startA, endA);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (kind === 'click') {
+        // Focused pearlescent sonar click wavefront with secondary inner phase line
+        ctx.strokeStyle = `rgba(196, 240, 248, ${(alpha * 0.5).toFixed(3)})`;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(wx, wy, r, startA, endA);
+        ctx.stroke();
+
+        if (r > 18) {
+          ctx.strokeStyle = `hsla(${hue}, 78%, 84%, ${(alpha * 0.2).toFixed(3)})`;
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.arc(wx, wy, r - 9, startA + 0.06, endA - 0.06);
+          ctx.stroke();
+        }
+      } else if (kind === 'song') {
+        // Broad, silky deep-ocean resonant pressure ring for large medusae & winged rays
+        ctx.strokeStyle = `hsla(${hue}, 74%, 82%, ${(alpha * 0.26).toFixed(3)})`;
+        ctx.lineWidth = 1.65;
+        ctx.beginPath();
+        ctx.arc(wx, wy, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        if (r > 24) {
+          ctx.strokeStyle = `hsla(${hue}, 82%, 88%, ${(alpha * 0.12).toFixed(3)})`;
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.arc(wx, wy, r - 14, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else if (kind === 'alarm') {
+        // Tight amber-coral warning wavefront
+        ctx.strokeStyle = `rgba(235, 162, 92, ${(alpha * 0.44).toFixed(3)})`;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.arc(wx, wy, r, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        // Gossamer aquamarine schooling contact chirp
+        ctx.strokeStyle = `hsla(${hue}, 78%, 80%, ${(alpha * 0.26).toFixed(3)})`;
+        ctx.lineWidth = 0.95;
+        ctx.beginPath();
+        ctx.arc(wx, wy, r, startA, endA);
+        ctx.stroke();
+      }
+    }
+
     ctx.restore();
   }
 

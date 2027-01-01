@@ -1638,7 +1638,17 @@ input[type='range'] {
   font-weight: 500;
 }
 
-/* Active Food-Web & Mutualism list */
+/* Bioacoustics & Active Food-Web / Mutualism list */
+.acoustic-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.acoustic-block .section-head {
+  align-items: center;
+}
+
 .foodweb-block {
   display: flex;
   flex-direction: column;

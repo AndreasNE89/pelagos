@@ -109,6 +109,10 @@ function applyCommand(
         forceObs: n > 0,
       };
     }
+    case 'sonarPing': {
+      world.sonarPing(cmd.x, cmd.y);
+      return {};
+    }
     case 'spawnArchetype': {
       const g = createArchetypeGenome(cmd.archetype, world.rng);
       const created = world.spawnGenome(g, cmd.x, cmd.y);

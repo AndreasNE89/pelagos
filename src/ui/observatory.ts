@@ -33,6 +33,7 @@ export interface ObservatoryCallbacks {
   onSpliceRelease: (genome: Genome, label: string) => void;
   onConfigPatch: (patch: Partial<WorldConfig>) => void;
   onRestoreEpoch: (epochIndex: number) => void;
+  onSonarPing: () => void;
 }
 
 /**
@@ -667,6 +668,18 @@ export class ObservatoryDrawer {
           </div>
         </div>
 
+        <div class="acoustic-block">
+          <div class="section-head">
+            <span>Bioacoustics</span>
+            <button class="mini-btn" data-act="sonar-ping" title="Emit active sonar ping (E)">Ping sonar</button>
+          </div>
+          <div class="perf-strip">
+            <div><span class="muted">Calls/m</span> <strong class="num" data-tel="ac-calls">0</strong></div>
+            <div><span class="muted">Echoes/m</span> <strong class="num" data-tel="ac-echoes">0</strong></div>
+            <div><span class="muted">Waves</span> <strong class="num" data-tel="ac-waves">0</strong></div>
+          </div>
+        </div>
+
         <div class="chart-block">
           <div class="chart-head stacked">
             <span class="chart-title">Trophic population dynamics</span>
@@ -735,6 +748,10 @@ export class ObservatoryDrawer {
         this.callbacks.onRestoreEpoch(idx);
       });
 
+      this.bodyEl.querySelector('[data-act="sonar-ping"]')?.addEventListener('click', () => {
+        this.callbacks.onSonarPing();
+      });
+
       const fwContainer = this.bodyEl.querySelector<HTMLElement>('[data-tel="foodweb"]')!;
       fwContainer.addEventListener('click', (e) => {
         const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-species-id]');
@@ -764,6 +781,9 @@ export class ObservatoryDrawer {
     setTxt('photo', `${latest?.phototrophs ?? 0}`);
     setTxt('omni', `${latest?.omnivores ?? 0}`);
     setTxt('pred', `${latest?.predators ?? 0}`);
+    setTxt('ac-calls', `${obs.acoustics.callsPerMin}`);
+    setTxt('ac-echoes', `${obs.acoustics.echoesPerMin}`);
+    setTxt('ac-waves', `${obs.acoustics.activeWaves}`);
 
     this.updatePerfStripOnly(perf);
     this.updateTimeMachineUI(obs);

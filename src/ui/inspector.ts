@@ -1,5 +1,6 @@
 import { BRAIN_INPUTS, BRAIN_OUTPUTS, Creature, Genome } from '../sim/types';
 import { MOTOR_LABELS, SENSOR_LABELS } from '../sim/brain';
+import { formatCallLabel } from '../sim/acoustics';
 import { cloneGenome, getBodyPlanKind, getTrophicGuild } from '../sim/genome';
 import { renderSpecimenPortrait } from '../render/portrait';
 import { clamp } from '../sim/prng';
@@ -43,6 +44,7 @@ export class SpecimenInspector {
   private healthText: HTMLElement;
   private vitalsEl: HTMLElement;
   private traitsEl: HTMLElement;
+  private voiceMetaEl: HTMLElement;
   private brainMetaEl: HTMLElement;
   private followBtn: HTMLButtonElement;
   private collectBtn: HTMLButtonElement;
@@ -107,6 +109,7 @@ export class SpecimenInspector {
       <div class="inspector-section">
         <div class="section-head">
           <span>Morphology and niche</span>
+          <span class="section-hint" data-ref="voice-meta"></span>
         </div>
         <div class="trait-grid" data-ref="traits"></div>
       </div>
@@ -132,6 +135,7 @@ export class SpecimenInspector {
     this.healthText = this.root.querySelector('[data-ref="health-val"]')!;
     this.vitalsEl = this.root.querySelector('[data-ref="vitals"]')!;
     this.traitsEl = this.root.querySelector('[data-ref="traits"]')!;
+    this.voiceMetaEl = this.root.querySelector('[data-ref="voice-meta"]')!;
     this.brainMetaEl = this.root.querySelector('[data-ref="brain-meta"]')!;
     this.followBtn = this.root.querySelector('[data-act="follow"]')!;
     this.collectBtn = this.root.querySelector('[data-act="collect"]')!;
@@ -270,6 +274,7 @@ export class SpecimenInspector {
 
   private renderGenomeDetails(g: Genome): void {
     this.brainMetaEl.textContent = `${BRAIN_INPUTS} sensors, ${g.brain.hiddenCount} recurrent, ${BRAIN_OUTPUTS} motors`;
+    this.voiceMetaEl.textContent = formatCallLabel(g);
     const prefC = Math.round(4 + g.preferredTemp * 44);
     this.traitsEl.innerHTML = [
       this.renderTrait('Segments', `${g.segmentCount}`, (g.segmentCount - 2) / 5),
@@ -536,10 +541,20 @@ function describeBehavior(c: Creature): { label: string; tone: string } {
       : { label: 'Receiving cleaning (+healing)', tone: 'amber' };
   }
   if (c.visionLeftThreat + c.visionRightThreat > 0.32) {
-    return { label: 'Evading predator', tone: 'warn' };
+    return c.acousticState === 'alert' && c.acousticGlow > 0.25
+      ? { label: 'Evading predator (sonar alert)', tone: 'warn' }
+      : { label: 'Evading predator', tone: 'warn' };
   }
   if (c.courtshipTargetId !== null) {
     return { label: 'Bioluminescent courtship', tone: 'amber' };
+  }
+  if (c.acousticState === 'ping' && c.acousticGlow > 0.28) {
+    return c.genome.trophic >= 0.62
+      ? { label: 'Echolocating prey', tone: 'teal' }
+      : { label: 'Emitting acoustic call', tone: 'teal' };
+  }
+  if (c.acousticState === 'chorus' && c.acousticGlow > 0.22) {
+    return { label: 'Acoustic-bioluminescent chorus', tone: 'teal' };
   }
   if (c.visionLeftFood + c.visionRightFood > 0.25 && c.genome.trophic > 0.5) {
     return { label: 'Pursuing prey', tone: 'warn' };
