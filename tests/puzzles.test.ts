@@ -120,19 +120,25 @@ describe('Pelagos Field Trials Puzzle Campaign', () => {
     expect(world.puzzlePacket?.toolCharges.jet).toBe(2);
   });
 
-  it('guarantees none of the 10 trials auto-win without player intervention across full timeLimitTicks', () => {
+  it('registers all 10 campaign field trials with unique ids', () => {
     expect(PUZZLES.length).toBe(10);
-    for (const puzzle of PUZZLES) {
+    expect(new Set(PUZZLES.map((p) => p.id)).size).toBe(10);
+  });
+
+  it.each(PUZZLES.map((p) => [p.id, p] as const))(
+    'Trial %s does not auto-win without player intervention across full timeLimitTicks',
+    (_id, puzzle) => {
       const world = new PelagosWorld();
       world.loadPuzzle(puzzle);
-      // Step passively across the entire timeLimitTicks (all 10 trials including Trial 8 to 2400 ticks)
+      // Step passively across the entire timeLimitTicks (including Trial 8 to 2400 ticks)
       stepUntilDone(world, puzzle.timeLimitTicks);
       expect(
         world.puzzleRuntime?.status,
         `Trial "${puzzle.id}" should fail (never auto-win) without player input across ${puzzle.timeLimitTicks} ticks`
       ).toBe('failed');
-    }
-  }, 90000);
+    },
+    30000
+  );
 
   it('Trial 1 (Current Shepherd) is cleanly solvable with 1-2 directional jets', () => {
     const world = new PelagosWorld();
