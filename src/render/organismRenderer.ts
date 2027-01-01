@@ -264,7 +264,7 @@ export class OrganismRenderer {
       drawArticulatedOrganism(ctx, g, segs, {
         phase,
         swimDrive,
-        biolumFlash: Math.min(1, biolumFlash + symbiosisGlow * 0.25),
+        biolumFlash: Math.min(1, biolumFlash + symbiosisGlow * 0.25 + (overlay.mode === 'halocline' ? 0.22 : 0)),
         energyRatio,
         mutagenGlow,
         damageFlash,
@@ -321,7 +321,7 @@ export class OrganismRenderer {
     const bufB = frame.buffers.bufB;
     const cols = frame.fluidCols;
     const rows = frame.fluidRows;
-    const boost = mode === 'hydrodynamics' ? 1.85 : 1.0;
+    const boost = mode === 'hydrodynamics' ? 1.85 : mode === 'halocline' ? 1.3 : 1.0;
 
     ctx.save();
     ctx.lineCap = 'round';
@@ -360,14 +360,19 @@ export class OrganismRenderer {
         ctx.strokeStyle =
           mode === 'hydrodynamics'
             ? `rgba(170, 232, 236, ${alpha.toFixed(3)})`
-            : `rgba(218, 228, 224, ${(alpha * 0.72).toFixed(3)})`;
+            : mode === 'halocline'
+              ? `rgba(232, 244, 248, ${(alpha * 0.85).toFixed(3)})`
+              : `rgba(218, 228, 224, ${(alpha * 0.72).toFixed(3)})`;
         ctx.lineWidth = m.size * 0.85;
         ctx.beginPath();
         ctx.moveTo(m.px - this.tmpVel.x * 0.06, m.py - this.tmpVel.y * 0.06);
         ctx.lineTo(m.x, m.y);
         ctx.stroke();
       } else {
-        ctx.fillStyle = `rgba(218, 228, 224, ${(alpha * 0.7).toFixed(3)})`;
+        ctx.fillStyle =
+          mode === 'halocline'
+            ? `rgba(232, 244, 248, ${(alpha * 0.82).toFixed(3)})`
+            : `rgba(218, 228, 224, ${(alpha * 0.7).toFixed(3)})`;
         ctx.beginPath();
         ctx.arc(m.x, m.y, m.size * 0.68, 0, Math.PI * 2);
         ctx.fill();

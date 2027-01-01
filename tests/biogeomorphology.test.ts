@@ -178,7 +178,7 @@ describe('Living Biogeomorphology (Coral Accretion & Bio-Erosion)', () => {
   });
 
   it('runs Scenario 10 (Living Atoll) stably with biogeomorphology telemetry and reefStats', () => {
-    expect(SCENARIOS.length).toBe(10);
+    expect(SCENARIOS.length).toBeGreaterThanOrEqual(10);
     const livingAtoll = getScenarioById('living-atoll');
     expect(livingAtoll.id).toBe('living-atoll');
     expect(livingAtoll.name).toBe('Living Atoll');

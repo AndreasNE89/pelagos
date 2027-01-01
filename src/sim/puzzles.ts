@@ -1,5 +1,5 @@
 import { FluidField } from './fluid';
-import { clamp } from './prng';
+import { PRNG, clamp } from './prng';
 import {
   ArchetypeId,
   Creature,
@@ -34,6 +34,7 @@ export interface PuzzleSetupHelper extends ScenarioWorldBuilder {
   /** Directly customize fluid fields or freshly spawned creatures after archetype setup. */
   setUniformNutrients(level: number): void;
   setRegionNutrients(xMin: number, xMax: number, level: number): void;
+  setVerticalRegionNutrients(yMin: number, yMax: number, level: number): void;
   spawnWoundedPredators(x: number, y: number, count: number, spread: number): void;
   spawnColdThermophiles(x: number, y: number, count: number, spread: number): void;
   spawnSingleCladeFounders(archetype: ArchetypeId, x: number, y: number, count: number, spread: number): void;
@@ -1182,9 +1183,598 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       };
     },
   },
+
+  // TRIAL 11: Thermohaline Stratification & Halocline Overturn
+  {
+    id: 'halocline-crossing',
+    title: 'Halocline Crossing',
+    subtitle: 'A dense hypersaline brine layer traps all mineral nutrients along the abyssal floor — ignite deep vents and lift plumes to overturn the halocline.',
+    hint: 'Switch to Salinity mode to see the sharp halocline. Place 2 Vents (5) along the deep floor and aim 1–2 upward Jets (6) to punch nutrient-rich brine into the Upper Sanctuary.',
+    seed: 701111,
+    recommendedMode: 'halocline',
+    allowedTools: ['observe', 'vent', 'jet', 'stir'],
+    toolLimits: { vent: 2, jet: 2, stir: -1 },
+    allowSonar: false,
+    allowFastJump: false,
+    timeLimitTicks: 960,
+    parTicks: 480,
+    parActions: 4,
+    config: {
+      sunlight: 0.68,
+      diurnalCycle: false,
+      viscosity: 0.002,
+      vorticity: 1.4,
+      mutationRate: 0.08,
+      ventIntensity: 1.65,
+      ambientTemp: 0.24,
+      ambientSalinity: 0.5,
+      haloclineStrength: 0.25,
+      nutrientRegen: 0.0,
+      carryingCapacity: 110,
+      westSunlightMultiplier: 1.0,
+      eastSunlightMultiplier: 1.0,
+      currentProfile: 'none',
+      dynamicReefs: false,
+    },
+    zones: [
+      {
+        id: 'upper-sanctuary',
+        label: 'Upper Sanctuary Nutrients ≥ 28%',
+        kind: 'nutrient',
+        x: 800,
+        y: 250,
+        radius: 215,
+      },
+    ],
+    setup: (w) => {
+      // Sharp halocline locks rich nutrients inside the deep hypersaline floor pool
+      w.setSalinityStratification(0.24, 0.88, 0.56);
+      w.setVerticalRegionNutrients(0, 520, 0.04);
+      w.setVerticalRegionNutrients(520, WORLD_HEIGHT, 1.85);
+      w.seedNutrientBloom(800, 725, 2.2, 250);
+      w.seedNutrientBloom(500, 735, 1.8, 185);
+      w.seedNutrientBloom(1100, 735, 1.8, 185);
+      w.spawnArchetype('grazer', 800, 230, 18, 220);
+    },
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const z = puzzle.zones[0];
+      const contrast = Math.max(0, world.fluid.haloclineContrast);
+      const contrastPsu = Math.round(contrast * 60);
+      const targetContrast = 0.28;
+      const mixedNow = contrast <= targetContrast;
+      const holdGoal = 45;
+      const mixHeld = advanceSustain(rt, 'overturn', mixedNow, holdGoal, advanceTimers);
+      const mixOk = mixHeld >= holdGoal;
+      const mixBase = clamp((0.62 - contrast) / (0.62 - targetContrast), 0, 1);
+      const mixProg = mixedNow ? 0.65 + (mixHeld / holdGoal) * 0.35 : mixBase * 0.65;
+
+      const meanN = measureZoneMeanField(world.fluid, world.fluid.nutrients, z.x, z.y, z.radius);
+      const pct = Math.round(meanN * 100);
+      const targetN = 0.28;
+      const richNow = meanN >= targetN;
+      const nutHeld = advanceSustain(rt, 'upwell', richNow, holdGoal, advanceTimers);
+      const nutOk = nutHeld >= holdGoal;
+      const nutBase = clamp((meanN - 0.04) / (targetN - 0.04), 0, 1);
+      const nutProg = richNow ? 0.65 + (nutHeld / holdGoal) * 0.35 : nutBase * 0.65;
+
+      const alive = world.creatures.length;
+      const aliveGoal = 10;
+      const aliveOk = alive >= aliveGoal;
+
+      return {
+        objectives: [
+          {
+            id: 'overturn-halocline',
+            label: 'Overturn halocline contrast to ≤ 17 PSU (hold 1.5s)',
+            progress: mixOk ? 1 : mixProg,
+            progressLabel: mixOk
+              ? `${contrastPsu} PSU locked`
+              : mixedNow
+                ? `${contrastPsu} PSU · ${(mixHeld / 30).toFixed(1)}s`
+                : `Δ${contrastPsu} / ≤17 PSU`,
+            satisfied: mixOk,
+          },
+          {
+            id: 'lift-nutrients',
+            label: 'Lift Upper Sanctuary nutrients to ≥ 28% (hold 1.5s)',
+            progress: nutOk ? 1 : nutProg,
+            progressLabel: nutOk
+              ? `${pct}% locked`
+              : richNow
+                ? `${pct}% · ${(nutHeld / 30).toFixed(1)}s`
+                : `${pct}% / 28%`,
+            satisfied: nutOk,
+          },
+          {
+            id: 'sustain-surface',
+            label: `Keep ≥ ${aliveGoal} organisms alive`,
+            progress: clamp(alive / aliveGoal, 0, 1),
+            progressLabel: `${alive} alive`,
+            satisfied: aliveOk,
+          },
+        ],
+        zones: [
+          {
+            ...z,
+            readout: `${pct}% · Δ${contrastPsu} PSU`,
+            progress: nutOk ? 1 : nutProg,
+          },
+        ],
+        allComplete: mixOk && nutOk && aliveOk,
+        earlyFailReason: alive < aliveGoal ? 'Surface colony collapsed above the brine barrier.' : undefined,
+      };
+    },
+  },
 ];
 
+// ---- Deterministic Daily Procedural Field Trials ----
+
+const DAILY_ID_RE = /^daily-(\d{4})-(\d{2})-(\d{2})$/;
+const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function formatLocalDateKey(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function normalizeDateKey(dateKey?: string): { key: string; dayIndex: number } {
+  if (dateKey) {
+    const m = DATE_KEY_RE.exec(dateKey);
+    if (m) {
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const da = Number(m[3]);
+      if (mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
+        const utcMs = Date.UTC(y, mo - 1, da);
+        const check = new Date(utcMs);
+        if (
+          check.getUTCFullYear() === y &&
+          check.getUTCMonth() === mo - 1 &&
+          check.getUTCDate() === da
+        ) {
+          return { key: dateKey, dayIndex: Math.floor(utcMs / 86_400_000) };
+        }
+      }
+    }
+  }
+  const today = formatLocalDateKey();
+  const m = DATE_KEY_RE.exec(today)!;
+  const utcMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return { key: today, dayIndex: Math.floor(utcMs / 86_400_000) };
+}
+
+function fnv1a32(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) || 1;
+}
+
+export function isDailyPuzzleId(id: string): boolean {
+  return DAILY_ID_RE.test(id);
+}
+
+/**
+ * Synthesize a deterministic bespoke Daily Procedural Field Trial for `dateKey` (`YYYY-MM-DD`).
+ * Rotates cleanly across 4 calibrated archetypes (Current Channel, Abyssal Thermal,
+ * Halocline Overturn, Echo Basin) so consecutive dates cover every discipline.
+ */
+export function getDailyPuzzle(dateKey?: string): PuzzleDefinition {
+  const { key, dayIndex } = normalizeDateKey(dateKey);
+  const id = `daily-${key}`;
+  const seed = fnv1a32(`pelagos-daily-v1:${key}`);
+  const rng = new PRNG(seed);
+  const templateIdx = ((dayIndex % 4) + 4) % 4;
+
+  if (templateIdx === 0) {
+    // Archetype 0: Procedural Current Channel
+    const wallX = Math.round(rng.range(720, 820));
+    const gapY = Math.round(rng.range(300, 600));
+    const gapHalf = 145;
+    const zx = Math.round(rng.range(1150, 1250));
+    const zy = Math.round(clamp(gapY + rng.range(-55, 55), 250, 650));
+    const goal = 8;
+    const holdGoal = 45;
+    return {
+      id,
+      title: 'Current Channel',
+      subtitle: 'Channel a steady directional current through today’s basalt strait to shepherd grazers into the eastern sanctuary.',
+      hint: 'Place 1–2 rightward Jets (6) aligned with the open canyon gap to sweep the western school cleanly into the target ring.',
+      seed,
+      recommendedMode: 'darkfield',
+      allowedTools: ['observe', 'jet', 'stir'],
+      toolLimits: { jet: 2, stir: -1 },
+      allowSonar: false,
+      allowFastJump: false,
+      timeLimitTicks: 900,
+      parTicks: 450,
+      parActions: 2,
+      config: {
+        sunlight: 0.95,
+        diurnalCycle: false,
+        viscosity: 0.0022,
+        vorticity: 1.35,
+        mutationRate: 0.08,
+        ventIntensity: 0,
+        ambientTemp: 0.26,
+        ambientSalinity: 0.5,
+        haloclineStrength: 0,
+        nutrientRegen: 0.5,
+        carryingCapacity: 110,
+        westSunlightMultiplier: 0.85,
+        eastSunlightMultiplier: 1.15,
+        currentProfile: 'none',
+        dynamicReefs: false,
+      },
+      zones: [
+        {
+          id: 'daily-sanctuary',
+          label: 'Eastern Sanctuary',
+          kind: 'sanctuary',
+          x: zx,
+          y: zy,
+          radius: 215,
+        },
+      ],
+      setup: (w) => {
+        if (gapY - gapHalf > 30) {
+          w.drawRockLine(wallX, 16, wallX, gapY - gapHalf, 26);
+        }
+        if (gapY + gapHalf < WORLD_HEIGHT - 30) {
+          w.drawRockLine(wallX, gapY + gapHalf, wallX, WORLD_HEIGHT - 16, 26);
+        }
+        w.setUniformNutrients(0.18);
+        w.seedNutrientBloom(zx, zy, 1.5, 200);
+        w.spawnArchetype('grazer', Math.max(260, wallX - 410), gapY, 18, 130);
+      },
+      evaluate: (world, rt, puzzle, advanceTimers) => {
+        const z = puzzle.zones[0];
+        const inside = countCreaturesInZone(world.creatures, z.x, z.y, z.radius);
+        const held = advanceSustain(rt, 'daily-sanctuary', inside >= goal, holdGoal, advanceTimers);
+        const countFrac = clamp(inside / goal, 0, 1);
+        const combined = inside >= goal ? 0.65 + (held / holdGoal) * 0.35 : countFrac * 0.65;
+        const done = held >= holdGoal;
+        return {
+          objectives: [
+            {
+              id: 'daily-guide',
+              label: `Guide ${goal}+ organisms into Eastern Sanctuary (hold 1.5s)`,
+              progress: done ? 1 : combined,
+              progressLabel: done
+                ? `${inside}/${goal} locked`
+                : inside >= goal
+                  ? `${inside}/${goal} · ${(held / 30).toFixed(1)}s`
+                  : `${inside} / ${goal}`,
+              satisfied: done,
+            },
+          ],
+          zones: [{ ...z, readout: `${inside}/${goal}`, progress: done ? 1 : combined }],
+          allComplete: done,
+          earlyFailReason: world.creatures.length < goal ? 'Too few living organisms remain.' : undefined,
+        };
+      },
+    };
+  }
+
+  if (templateIdx === 1) {
+    // Archetype 1: Procedural Abyssal Thermal
+    const zx = Math.round(rng.range(640, 960));
+    const zy = Math.round(rng.range(430, 500));
+    const aliveGoal = 12;
+    const holdGoal = 60;
+    const targetTemp = 0.36;
+    return {
+      id,
+      title: 'Abyssal Thermal',
+      subtitle: 'Ignite hydrothermal vents below today’s abyssal trench before the deep thermophile school freezes.',
+      hint: 'Place 2 Vents (5) along the floor directly beneath the thermal ring. Switch to Thermal mode to inspect plume lift.',
+      seed,
+      recommendedMode: 'thermal',
+      allowedTools: ['observe', 'vent', 'jet'],
+      toolLimits: { vent: 3, jet: 2 },
+      allowSonar: false,
+      allowFastJump: false,
+      timeLimitTicks: 840,
+      parTicks: 390,
+      parActions: 2,
+      config: {
+        sunlight: 0,
+        diurnalCycle: false,
+        viscosity: 0.0024,
+        vorticity: 1.5,
+        mutationRate: 0.08,
+        ventIntensity: 1.45,
+        ambientTemp: 0.08,
+        ambientSalinity: 0.5,
+        haloclineStrength: 0,
+        nutrientRegen: 0.02,
+        carryingCapacity: 100,
+        westSunlightMultiplier: 0,
+        eastSunlightMultiplier: 0,
+        currentProfile: 'none',
+        dynamicReefs: false,
+      },
+      zones: [
+        {
+          id: 'daily-trench',
+          label: 'Abyssal Trench ≥ 20°C',
+          kind: 'thermal',
+          x: zx,
+          y: zy,
+          radius: 215,
+        },
+      ],
+      setup: (w) => {
+        const ledgeOffset = Math.round(rng.range(310, 390));
+        w.drawRockLine(
+          clamp(zx - ledgeOffset - 160, 80, WORLD_WIDTH - 200),
+          WORLD_HEIGHT - 125,
+          clamp(zx - ledgeOffset, 180, WORLD_WIDTH - 120),
+          WORLD_HEIGHT - 62,
+          24
+        );
+        w.drawRockLine(
+          clamp(zx + ledgeOffset, 120, WORLD_WIDTH - 180),
+          WORLD_HEIGHT - 62,
+          clamp(zx + ledgeOffset + 160, 200, WORLD_WIDTH - 80),
+          WORLD_HEIGHT - 125,
+          24
+        );
+        w.setUniformNutrients(0.14);
+        w.spawnColdThermophiles(zx, zy, 18, 128);
+      },
+      evaluate: (world, rt, puzzle, advanceTimers) => {
+        const z = puzzle.zones[0];
+        const meanT = measureZoneMeanField(world.fluid, world.fluid.temp, z.x, z.y, z.radius);
+        const curC = Math.round(4 + meanT * 44);
+        const alive = world.creatures.length;
+        const warmOk = meanT >= targetTemp;
+        const held = advanceSustain(rt, 'daily-warm', warmOk && alive >= aliveGoal, holdGoal, advanceTimers);
+        const doneWarm = held >= holdGoal;
+        const tempFrac = clamp((meanT - 0.08) / (targetTemp - 0.08), 0, 1);
+        const prog = warmOk ? 0.65 + (held / holdGoal) * 0.35 : tempFrac * 0.65;
+        return {
+          objectives: [
+            {
+              id: 'daily-warm',
+              label: 'Warm Abyssal Trench average to ≥ 20°C (hold 2.0s)',
+              progress: doneWarm ? 1 : prog,
+              progressLabel: doneWarm
+                ? `${curC}°C locked`
+                : warmOk
+                  ? `${curC}°C · ${(held / 30).toFixed(1)}s`
+                  : `${curC}°C / 20°C`,
+              satisfied: doneWarm,
+            },
+            {
+              id: 'daily-thermo-alive',
+              label: `Keep ≥ ${aliveGoal} thermophiles alive`,
+              progress: clamp(alive / aliveGoal, 0, 1),
+              progressLabel: `${alive} alive`,
+              satisfied: alive >= aliveGoal,
+            },
+          ],
+          zones: [{ ...z, readout: `${curC}°C`, progress: doneWarm ? 1 : prog }],
+          allComplete: doneWarm && alive >= aliveGoal,
+          earlyFailReason: alive < aliveGoal ? `Only ${alive} thermophiles survived the abyssal freeze.` : undefined,
+        };
+      },
+    };
+  }
+
+  if (templateIdx === 2) {
+    // Archetype 2: Procedural Halocline Overturn
+    const zx = Math.round(rng.range(650, 950));
+    const zy = 250;
+    const haloY = Number(rng.range(0.53, 0.59).toFixed(2));
+    const holdGoal = 45;
+    const targetContrast = 0.28;
+    const targetN = 0.26;
+    const aliveGoal = 10;
+    return {
+      id,
+      title: 'Halocline Overturn',
+      subtitle: 'Break today’s deep brine stratification and upwell trapped floor nutrients into the sunlit upper sanctuary.',
+      hint: 'Place 2 Vents (5) on the deep floor and aim 1–2 upward Jets (6) beneath the Upper Sanctuary to overturn the halocline.',
+      seed,
+      recommendedMode: 'halocline',
+      allowedTools: ['observe', 'vent', 'jet', 'stir'],
+      toolLimits: { vent: 2, jet: 2, stir: -1 },
+      allowSonar: false,
+      allowFastJump: false,
+      timeLimitTicks: 960,
+      parTicks: 480,
+      parActions: 4,
+      config: {
+        sunlight: 0.68,
+        diurnalCycle: false,
+        viscosity: 0.002,
+        vorticity: 1.4,
+        mutationRate: 0.08,
+        ventIntensity: 1.65,
+        ambientTemp: 0.24,
+        ambientSalinity: 0.5,
+        haloclineStrength: 0.24,
+        nutrientRegen: 0.0,
+        carryingCapacity: 110,
+        westSunlightMultiplier: 1.0,
+        eastSunlightMultiplier: 1.0,
+        currentProfile: 'none',
+        dynamicReefs: false,
+      },
+      zones: [
+        {
+          id: 'daily-upwell',
+          label: 'Upper Sanctuary Nutrients ≥ 26%',
+          kind: 'nutrient',
+          x: zx,
+          y: zy,
+          radius: 215,
+        },
+      ],
+      setup: (w) => {
+        w.setSalinityStratification(0.24, 0.88, haloY);
+        w.setVerticalRegionNutrients(0, 520, 0.04);
+        w.setVerticalRegionNutrients(520, WORLD_HEIGHT, 1.85);
+        w.seedNutrientBloom(zx, 725, 2.2, 240);
+        w.seedNutrientBloom(clamp(zx - 280, 260, WORLD_WIDTH - 260), 735, 1.75, 180);
+        w.seedNutrientBloom(clamp(zx + 280, 260, WORLD_WIDTH - 260), 735, 1.75, 180);
+        w.spawnArchetype('grazer', zx, 230, 18, 210);
+      },
+      evaluate: (world, rt, puzzle, advanceTimers) => {
+        const z = puzzle.zones[0];
+        const contrast = Math.max(0, world.fluid.haloclineContrast);
+        const contrastPsu = Math.round(contrast * 60);
+        const mixedNow = contrast <= targetContrast;
+        const mixHeld = advanceSustain(rt, 'daily-mix', mixedNow, holdGoal, advanceTimers);
+        const mixOk = mixHeld >= holdGoal;
+        const mixProg = mixedNow
+          ? 0.65 + (mixHeld / holdGoal) * 0.35
+          : clamp((0.62 - contrast) / (0.62 - targetContrast), 0, 1) * 0.65;
+
+        const meanN = measureZoneMeanField(world.fluid, world.fluid.nutrients, z.x, z.y, z.radius);
+        const pct = Math.round(meanN * 100);
+        const richNow = meanN >= targetN;
+        const nutHeld = advanceSustain(rt, 'daily-nut', richNow, holdGoal, advanceTimers);
+        const nutOk = nutHeld >= holdGoal;
+        const nutProg = richNow
+          ? 0.65 + (nutHeld / holdGoal) * 0.35
+          : clamp((meanN - 0.04) / (targetN - 0.04), 0, 1) * 0.65;
+
+        const alive = world.creatures.length;
+        const aliveOk = alive >= aliveGoal;
+        return {
+          objectives: [
+            {
+              id: 'daily-overturn',
+              label: 'Overturn halocline contrast to ≤ 17 PSU (hold 1.5s)',
+              progress: mixOk ? 1 : mixProg,
+              progressLabel: mixOk
+                ? `${contrastPsu} PSU locked`
+                : mixedNow
+                  ? `${contrastPsu} PSU · ${(mixHeld / 30).toFixed(1)}s`
+                  : `Δ${contrastPsu} / ≤17 PSU`,
+              satisfied: mixOk,
+            },
+            {
+              id: 'daily-upwell',
+              label: 'Lift Upper Sanctuary nutrients to ≥ 26% (hold 1.5s)',
+              progress: nutOk ? 1 : nutProg,
+              progressLabel: nutOk
+                ? `${pct}% locked`
+                : richNow
+                  ? `${pct}% · ${(nutHeld / 30).toFixed(1)}s`
+                  : `${pct}% / 26%`,
+              satisfied: nutOk,
+            },
+            {
+              id: 'daily-halo-alive',
+              label: `Keep ≥ ${aliveGoal} organisms alive`,
+              progress: clamp(alive / aliveGoal, 0, 1),
+              progressLabel: `${alive} alive`,
+              satisfied: aliveOk,
+            },
+          ],
+          zones: [{ ...z, readout: `${pct}% · Δ${contrastPsu} PSU`, progress: nutOk ? 1 : nutProg }],
+          allComplete: mixOk && nutOk && aliveOk,
+          earlyFailReason: alive < aliveGoal ? 'Surface colony collapsed above the brine layer.' : undefined,
+        };
+      },
+    };
+  }
+
+  // Archetype 3: Procedural Echo Basin
+  const zx = Math.round(rng.range(680, 920));
+  const zy = Math.round(rng.range(410, 490));
+  const solidGoal = 22;
+  const echoGoal = 8;
+  return {
+    id,
+    title: 'Echo Basin',
+    subtitle: 'Sculpt basalt acoustic reflector walls around today’s open basin and emit sonar waves to register 8 reef echoes.',
+    hint: 'Choose Reef (4) → Build reef to curve basalt reflectors flanking the basin, then press E inside the ring to bounce sonar echoes.',
+    seed,
+    recommendedMode: 'darkfield',
+    allowedTools: ['observe', 'rock', 'jet'],
+    toolLimits: { rock: -1, jet: 1 },
+    allowSonar: true,
+    allowFastJump: false,
+    timeLimitTicks: 840,
+    parTicks: 330,
+    parActions: 5,
+    config: {
+      sunlight: 0.78,
+      diurnalCycle: false,
+      viscosity: 0.0024,
+      vorticity: 1.35,
+      mutationRate: 0.08,
+      ventIntensity: 0,
+      ambientTemp: 0.25,
+      ambientSalinity: 0.5,
+      haloclineStrength: 0,
+      nutrientRegen: 0.9,
+      carryingCapacity: 110,
+      westSunlightMultiplier: 1.0,
+      eastSunlightMultiplier: 1.0,
+      currentProfile: 'gentle-gyre',
+      dynamicReefs: false,
+    },
+    zones: [
+      {
+        id: 'daily-acoustic',
+        label: 'Resonance Basin (Build Walls + E)',
+        kind: 'acoustic',
+        x: zx,
+        y: zy,
+        radius: 260,
+      },
+    ],
+    setup: (w) => {
+      w.seedNutrientBloom(zx, zy, 1.4, 240);
+      w.spawnArchetype('medusa', zx, zy, 8, 175);
+      w.spawnArchetype('pteropod', zx, zy, 8, 185);
+    },
+    evaluate: (world, _rt, puzzle, _advanceTimers) => {
+      const z = puzzle.zones[0];
+      const solid = countSolidCells(world.fluid);
+      const echoes = world.totalReefEchoes;
+      const alive = world.creatures.length;
+      const wallOk = solid >= solidGoal;
+      const echoOk = echoes >= echoGoal;
+      const prog = clamp(solid / solidGoal, 0, 1) * 0.35 + clamp(echoes / echoGoal, 0, 1) * 0.65;
+      return {
+        objectives: [
+          {
+            id: 'daily-reflectors',
+            label: 'Sculpt basalt acoustic reflector walls',
+            progress: clamp(solid / solidGoal, 0, 1),
+            progressLabel: wallOk ? 'Built' : `${Math.round(clamp(solid / solidGoal, 0, 1) * 100)}%`,
+            satisfied: wallOk,
+          },
+          {
+            id: 'daily-echoes',
+            label: `Register ≥ ${echoGoal} physical basalt reef echoes (press E)`,
+            progress: clamp(echoes / echoGoal, 0, 1),
+            progressLabel: `${echoes} / ${echoGoal}`,
+            satisfied: echoOk,
+          },
+        ],
+        zones: [{ ...z, readout: `${echoes}/${echoGoal} echoes`, progress: prog }],
+        allComplete: wallOk && echoOk && alive >= 10,
+        earlyFailReason: alive < 10 ? 'Too many organisms were lost during reef sculpting.' : undefined,
+      };
+    },
+  };
+}
+
 export function getPuzzleById(id: string): PuzzleDefinition {
+  if (isDailyPuzzleId(id)) {
+    return getDailyPuzzle(id.slice(6));
+  }
   return PUZZLES.find((p) => p.id === id) ?? PUZZLES[0];
 }
 
@@ -1338,11 +1928,12 @@ export function evaluatePuzzleStep(
   }
 
   const shouldBuildPacket = buildPacket || justWon || justFailed;
+  const daily = isDailyPuzzleId(puzzle.id);
   const packet: PuzzleStatePacket | null = shouldBuildPacket
     ? {
         puzzleId: puzzle.id,
         runId: rt.runId,
-        index: getPuzzleIndex(puzzle.id),
+        index: daily ? 0 : getPuzzleIndex(puzzle.id),
         totalPuzzles: PUZZLES.length,
         title: puzzle.title,
         subtitle: puzzle.subtitle,
@@ -1362,6 +1953,7 @@ export function evaluatePuzzleStep(
         objectives: evalRes.objectives,
         zones: evalRes.zones,
         recommendedMode: puzzle.recommendedMode,
+        ...(daily ? { isDaily: true, dateKey: puzzle.id.slice(6) } : {}),
       }
     : null;
 

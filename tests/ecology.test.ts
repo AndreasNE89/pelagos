@@ -21,6 +21,8 @@ function makePoint(overrides: Partial<TelemetryPoint>): TelemetryPoint {
     meanTempPref: 0.3,
     meanNutrients: 0.48,
     reefCoveragePct: 0,
+    meanSalinity: 0.5,
+    haloclineContrast: 0,
     ...overrides,
   };
 }

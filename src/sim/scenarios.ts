@@ -448,6 +448,60 @@ export const SCENARIOS: readonly ScenarioDefinition[] = [
       w.spawnArchetype('predator', 800, 250, 5, 260);
     },
   },
+  {
+    id: 'brine-abyss',
+    name: 'Brine Abyss',
+    summary:
+      'A dense hypersaline floor lake shimmers beneath a brackish sunlit surface, driving halocline stratification, double-diffusive vent plumes, and osmoregulatory speciation.',
+    seed: 20270824,
+    config: {
+      sunlight: 1.0,
+      diurnalCycle: true,
+      diurnalPeriod: 2400,
+      viscosity: 0.0024,
+      vorticity: 1.45,
+      mutationRate: 0.26,
+      ventIntensity: 1.25,
+      ambientTemp: 0.24,
+      ambientSalinity: 0.5,
+      haloclineStrength: 0.72,
+      nutrientRegen: 1.0,
+      carryingCapacity: 175,
+      westSunlightMultiplier: 1.0,
+      eastSunlightMultiplier: 1.0,
+      currentProfile: 'gentle-gyre',
+      dynamicReefs: true,
+      reefGrowthRate: 1.0,
+    },
+    setup: (w) => {
+      // Sharp pelagic halocline separating brackish upper water (19 PSU) from a dense abyssal brine lake (58 PSU)
+      w.setSalinityStratification(0.24, 0.88, 0.58);
+
+      // Sculpted volcanic basin rim cradling the hypersaline brine lake
+      w.drawRockLine(160, 560, 360, 660, 26);
+      w.drawRockDisk(375, 670, 24);
+      w.drawRockLine(1440, 560, 1240, 660, 26);
+      w.drawRockDisk(1225, 670, 24);
+
+      // Twin hydrothermal chimneys ready to drive double-diffusive salt-finger plumes
+      w.addVent(560, WORLD_HEIGHT - 96, 1.05, 52);
+      w.addVent(1040, WORLD_HEIGHT - 96, 1.05, 52);
+
+      // Rich mineral nutrients pooled in the deep brine lake + surface photic blooms
+      w.seedNutrientBloom(800, 720, 1.9, 240);
+      w.seedNutrientBloom(540, 740, 1.5, 170);
+      w.seedNutrientBloom(1060, 740, 1.5, 170);
+      w.seedNutrientBloom(460, 240, 1.2, 180);
+      w.seedNutrientBloom(1140, 240, 1.2, 180);
+
+      // Stratified community: surface grazers, mid-water rays & medusae, and armored halophile bottom-dwellers
+      w.spawnArchetype('grazer', 520, 230, 16, 170);
+      w.spawnArchetype('pteropod', 1060, 300, 14, 175);
+      w.spawnArchetype('medusa', 800, 360, 10, 180);
+      w.spawnHalophiles?.(800, 710, 14, 210);
+      w.spawnArchetype('predator', 800, 260, 6, 220);
+    },
+  },
 ];
 
 export function getScenarioById(id: string): ScenarioDefinition {

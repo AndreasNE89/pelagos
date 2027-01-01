@@ -1,8 +1,10 @@
-import { PUZZLES } from '../sim/puzzles';
+import { PUZZLES, getDailyPuzzle } from '../sim/puzzles';
 import { PuzzleStatePacket, ToolId } from '../sim/types';
 import { clamp } from '../sim/prng';
 import {
   TrialProgressMap,
+  getDailyDateKey,
+  getDailyStreak,
   getSolvedCount,
   getTotalStars,
 } from './puzzleStorage';
@@ -305,7 +307,9 @@ export class PuzzleHud {
 
     this.syncHudVisibility();
 
-    this.indexEl.textContent = `${packet.index + 1}/${packet.totalPuzzles}`;
+    this.indexEl.textContent = packet.isDaily
+      ? 'Daily'
+      : `${packet.index + 1}/${packet.totalPuzzles}`;
     this.titleEl.textContent = packet.title;
     this.subtitleEl.textContent = packet.subtitle;
     this.hintBoxEl.textContent = packet.hint;
@@ -403,13 +407,21 @@ export class PuzzleHud {
         .join('');
       const timeMet = packet.tick <= packet.parTicks;
       const actMet = packet.actionsUsed <= packet.parActions;
+      const resultSub = packet.isDaily
+        ? `Daily Trial · ${escapeHtml(packet.dateKey ?? getDailyDateKey())}`
+        : `Field Trial ${packet.index + 1} of ${packet.totalPuzzles}`;
+      const primaryBtn = packet.isDaily
+        ? `<button class="action-btn primary" data-act="open-atlas">Browse atlas</button>`
+        : hasNext
+          ? `<button class="action-btn primary" data-act="next-trial">Next trial</button>`
+          : `<button class="action-btn primary" data-act="open-atlas">View completed atlas</button>`;
 
       this.resultBackdropEl.innerHTML = `
         <div class="trial-result-card win">
           <div class="tr-head">
             <div>
               <h2 class="tr-title">${escapeHtml(packet.title)} complete</h2>
-              <p class="tr-sub">Field Trial ${packet.index + 1} of ${packet.totalPuzzles}</p>
+              <p class="tr-sub">${resultSub}</p>
             </div>
             <div class="par-medals" aria-label="${packet.starsEarned} of 3 par medallions earned">${medallions}</div>
           </div>
@@ -426,11 +438,7 @@ export class PuzzleHud {
             </div>
           </div>
           <div class="tr-actions">
-            ${
-              hasNext
-                ? `<button class="action-btn primary" data-act="next-trial">Next trial</button>`
-                : `<button class="action-btn primary" data-act="open-atlas">View completed atlas</button>`
-            }
+            ${primaryBtn}
             <button class="action-btn" data-act="replay-trial">${packet.starsEarned < 3 ? 'Replay for 3◆' : 'Replay'}</button>
             <button class="action-btn" data-act="keep-observing">Keep observing</button>
           </div>
@@ -486,6 +494,46 @@ export class PuzzleHud {
     const maxStars = PUZZLES.length * 3;
     const activeId = this.lastPacket?.puzzleId ?? null;
 
+    const todayKey = getDailyDateKey();
+    const daily = getDailyPuzzle(todayKey);
+    const dailyRec = Object.prototype.hasOwnProperty.call(this.progress, daily.id)
+      ? this.progress[daily.id]
+      : undefined;
+    const dailyEarned = dailyRec?.stars ?? 0;
+    const dailyMedals = [1, 2, 3]
+      .map((n) => `<span class="par-medal sm ${dailyEarned >= n ? 'earned' : ''}">◆</span>`)
+      .join('');
+    const dailyTools = daily.allowedTools
+      .filter((t) => t !== 'observe')
+      .map((t) => TOOL_DISPLAY[t]);
+    if (daily.allowSonar) dailyTools.push('Sonar');
+    const dailyBestText = dailyRec
+      ? `Best ${(dailyRec.bestTicks / 30).toFixed(1)}s · ${dailyRec.bestActions} act`
+      : `Par ${(daily.parTicks / 30).toFixed(0)}s · ${daily.parActions} act`;
+    const streak = getDailyStreak(this.progress, todayKey);
+    const streakHtml =
+      streak >= 1 ? `<span class="daily-streak-pill num">${streak}-day streak</span>` : '';
+
+    const dailyCard = `
+      <button class="daily-trial-card ${activeId === daily.id ? 'active' : ''} ${dailyEarned > 0 ? 'solved' : ''}" data-puzzle-id="${escapeHtml(daily.id)}">
+        <div class="daily-card-head">
+          <div class="daily-card-title-group">
+            <span class="daily-badge num">Daily · ${escapeHtml(todayKey)}</span>
+            <span class="atlas-name">${escapeHtml(daily.title)}</span>
+          </div>
+          <div class="daily-card-meta">
+            ${streakHtml}
+            <span class="atlas-medals">${dailyMedals}</span>
+          </div>
+        </div>
+        <p class="atlas-desc">${escapeHtml(daily.subtitle)}</p>
+        <div class="atlas-foot">
+          <span class="atlas-tools">${escapeHtml(dailyTools.join(', '))}</span>
+          <span class="atlas-best num">${dailyBestText}</span>
+        </div>
+      </button>
+    `;
+
     const cards = PUZZLES.map((p, idx) => {
       const rec = this.progress[p.id];
       const earned = rec?.stars ?? 0;
@@ -502,7 +550,7 @@ export class PuzzleHud {
         : `Par ${(p.parTicks / 30).toFixed(0)}s · ${p.parActions} act`;
 
       return `
-        <button class="atlas-card ${activeId === p.id ? 'active' : ''} ${earned > 0 ? 'solved' : ''}" data-puzzle-id="${p.id}">
+        <button class="atlas-card ${activeId === p.id ? 'active' : ''} ${earned > 0 ? 'solved' : ''}" data-puzzle-id="${escapeHtml(p.id)}">
           <div class="atlas-card-head">
             <span class="atlas-num num">${idx + 1}</span>
             <span class="atlas-name">${escapeHtml(p.title)}</span>
@@ -510,7 +558,7 @@ export class PuzzleHud {
           </div>
           <p class="atlas-desc">${escapeHtml(p.subtitle)}</p>
           <div class="atlas-foot">
-            <span class="atlas-tools">${tools.join(', ')}</span>
+            <span class="atlas-tools">${escapeHtml(tools.join(', '))}</span>
             <span class="atlas-best num">${bestText}</span>
           </div>
         </button>
@@ -529,7 +577,10 @@ export class PuzzleHud {
             <button class="icon-btn" data-act="close-atlas" aria-label="Close field trials">×</button>
           </div>
         </div>
-        <div class="atlas-grid">${cards}</div>
+        <div class="atlas-body">
+          ${dailyCard}
+          <div class="atlas-grid">${cards}</div>
+        </div>
       </div>
     `;
 

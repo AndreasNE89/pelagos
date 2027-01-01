@@ -76,5 +76,42 @@ describe('Zero-Copy Worker Frame Packer', () => {
     expect(frame.observatory!.epochs.length).toBeGreaterThanOrEqual(1);
     expect(frame.observatory!.challenges.length).toBe(4);
     expect(frame.observatory!.fieldNotes.length).toBeGreaterThan(0);
+    expect(frame.observatory!.oceanStats.meanSalinityPsu).toBeGreaterThan(0);
+  });
+
+  it('packs RG8 bufBio with biofilm in even indices (R) and salinity in odd indices (G)', () => {
+    const world = new PelagosWorld(20270824);
+    world.loadScenario(getScenarioById('brine-abyss'));
+
+    // Seed an explicit known biofilm + salinity pair at two interior cells
+    const cols = world.fluid.cols;
+    const rows = world.fluid.rows;
+    const topIdx = 6 * cols + 64;
+    const botIdx = (rows - 7) * cols + 64;
+    world.fluid.biofilm[topIdx] = 0.8;
+    world.fluid.salinity[topIdx] = 0.2;
+    world.fluid.biofilm[botIdx] = 0.1;
+    world.fluid.salinity[botIdx] = 0.9;
+
+    const buffers = createFrameBuffers(cols, rows);
+    expect(buffers.bufBio.length).toBe(cols * rows * 2);
+
+    const frame = packWorldFrame(world, buffers, {
+      selectedCreatureId: null,
+      showTrails: false,
+      includeObservatory: true,
+      simMsPerTick: 0.5,
+      jumpingRemaining: 0,
+    });
+
+    // Even index = R (biofilm), Odd index = G (salinity); match Float32Array quantization
+    const quantize = (v: number) => (Math.fround(v) * 255 + 0.5) | 0;
+    expect(frame.buffers.bufBio[topIdx * 2]).toBe(quantize(0.8));
+    expect(frame.buffers.bufBio[topIdx * 2 + 1]).toBe(quantize(0.2));
+    expect(frame.buffers.bufBio[botIdx * 2]).toBe(quantize(0.1));
+    expect(frame.buffers.bufBio[botIdx * 2 + 1]).toBe(quantize(0.9));
+
+    // Stratified Brine Abyss oceanStats reflects strong bottom-vs-top salinity contrast
+    expect(frame.observatory!.oceanStats.haloclineDeltaPsu).toBeGreaterThan(20);
   });
 });

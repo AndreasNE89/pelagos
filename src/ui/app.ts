@@ -1,6 +1,6 @@
 import { SimClient } from '../sim/simClient';
 import { SCENARIOS, getScenarioById } from '../sim/scenarios';
-import { PUZZLES, getPuzzleById, getPuzzleIndex } from '../sim/puzzles';
+import { PUZZLES, getPuzzleById, getPuzzleIndex, isDailyPuzzleId } from '../sim/puzzles';
 import { REEF_TEMPLATES } from '../sim/reefTemplates';
 import {
   ArchetypeId,
@@ -155,6 +155,10 @@ export class PelagosApp {
       onSelectPuzzle: (puzzleId) => this.startPuzzle(puzzleId),
       onRetryPuzzle: () => this.startPuzzle(this.activePuzzleId),
       onNextPuzzle: () => {
+        if (isDailyPuzzleId(this.activePuzzleId)) {
+          this.puzzleHud.openAtlas(this.trialPickerBtn);
+          return;
+        }
         const idx = getPuzzleIndex(this.activePuzzleId);
         const next = PUZZLES[(idx + 1) % PUZZLES.length];
         this.startPuzzle(next.id);
@@ -378,6 +382,7 @@ export class PelagosApp {
         <button class="seg-btn" data-mode="fluorescence">Fluorescence</button>
         <button class="seg-btn" data-mode="hydrodynamics">Flow</button>
         <button class="seg-btn" data-mode="thermal">Thermal</button>
+        <button class="seg-btn" data-mode="halocline">Salinity</button>
       </div>
     `;
 
@@ -629,11 +634,15 @@ export class PelagosApp {
     this.scenarioSelect.classList.toggle('hidden', inTrials);
     this.trialPickerBtn.classList.toggle('hidden', !inTrials);
     if (inTrials) {
-      const idx = getPuzzleIndex(this.activePuzzleId);
       const p = getPuzzleById(this.activePuzzleId);
       const label = document.createElement('span');
       label.className = 'picker-label';
-      label.textContent = `Trial ${idx + 1}: ${p.title}`;
+      if (isDailyPuzzleId(this.activePuzzleId)) {
+        label.textContent = `Daily: ${p.title}`;
+      } else {
+        const idx = getPuzzleIndex(this.activePuzzleId);
+        label.textContent = `Trial ${idx + 1}: ${p.title}`;
+      }
       const caret = document.createElement('span');
       caret.className = 'picker-caret';
       caret.setAttribute('aria-hidden', 'true');
@@ -692,6 +701,16 @@ export class PelagosApp {
     this.showToast(this.showTrails ? 'Motion ribbons enabled' : 'Motion ribbons hidden');
   }
 
+  private formatPuzzleTitle(puzzle: PuzzleStatePacket): string {
+    return puzzle.isDaily
+      ? `Daily (${puzzle.dateKey ?? 'Today'}): ${puzzle.title}`
+      : `Trial ${puzzle.index + 1}: ${puzzle.title}`;
+  }
+
+  private formatPuzzleSlug(puzzle: PuzzleStatePacket): string {
+    return puzzle.isDaily ? puzzle.puzzleId : `trial-${puzzle.index + 1}-${puzzle.puzzleId}`;
+  }
+
   private handleCapturePlate(): void {
     const frame = this.sim.getFrame();
     this.fluidRenderer.renderPacked(
@@ -706,7 +725,7 @@ export class PelagosApp {
     );
 
     const displayName = frame.puzzle
-      ? `Trial ${frame.puzzle.index + 1}: ${frame.puzzle.title}`
+      ? this.formatPuzzleTitle(frame.puzzle)
       : getScenarioById(frame.scenarioId).name;
     captureSpecimenPlate(this.fluidCanvas, this.organismCanvas, {
       scenarioName: displayName,
@@ -723,11 +742,9 @@ export class PelagosApp {
     const frame = this.sim.getFrame();
     const obs = this.sim.getObservatory();
     const title = frame.puzzle
-      ? `Trial ${frame.puzzle.index + 1}: ${frame.puzzle.title}`
+      ? this.formatPuzzleTitle(frame.puzzle)
       : getScenarioById(frame.scenarioId).name;
-    const slug = frame.puzzle
-      ? `trial-${frame.puzzle.index + 1}-${frame.puzzle.puzzleId}`
-      : frame.scenarioId;
+    const slug = frame.puzzle ? this.formatPuzzleSlug(frame.puzzle) : frame.scenarioId;
     const svg = buildCladogramMonographSvg(obs, title);
     downloadTextArtifact(
       svg,
@@ -740,9 +757,7 @@ export class PelagosApp {
   private exportTelemetryCsv(): void {
     const frame = this.sim.getFrame();
     const obs = this.sim.getObservatory();
-    const slug = frame.puzzle
-      ? `trial-${frame.puzzle.index + 1}-${frame.puzzle.puzzleId}`
-      : frame.scenarioId;
+    const slug = frame.puzzle ? this.formatPuzzleSlug(frame.puzzle) : frame.scenarioId;
     const csv = buildTelemetryCsv(obs);
     downloadTextArtifact(
       csv,
@@ -1008,7 +1023,7 @@ export class PelagosApp {
     }
     const frame = this.sim.getFrame();
     const base = frame.puzzle
-      ? `pelagos-trial-${frame.puzzle.index + 1}-${frame.puzzle.puzzleId}`
+      ? `pelagos-${this.formatPuzzleSlug(frame.puzzle)}`
       : `pelagos-${frame.scenarioId}-gen${frame.maxGeneration}`;
     const ok = this.clipRecorder.start(
       this.organismCanvas.width,
@@ -1614,7 +1629,7 @@ export class PelagosApp {
 
     if (this.clipRecorder.isRecording()) {
       const displayName = frame.puzzle
-        ? `Trial ${frame.puzzle.index + 1}: ${frame.puzzle.title}`
+        ? this.formatPuzzleTitle(frame.puzzle)
         : getScenarioById(frame.scenarioId).name;
       this.clipRecorder.captureFrame(
         this.fluidCanvas,

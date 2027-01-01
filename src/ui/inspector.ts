@@ -1,6 +1,7 @@
 import { BRAIN_INPUTS, BRAIN_OUTPUTS, Creature, Genome } from '../sim/types';
 import { MOTOR_LABELS, SENSOR_LABELS } from '../sim/brain';
 import { formatCallLabel } from '../sim/acoustics';
+import { computeOsmoticNiche } from '../sim/fluid';
 import { cloneGenome, getBodyPlanKind, getTrophicGuild } from '../sim/genome';
 import { renderSpecimenPortrait } from '../render/portrait';
 import { clamp } from '../sim/prng';
@@ -110,7 +111,7 @@ export class SpecimenInspector {
       </div>
       <div class="inspector-section">
         <div class="section-head">
-          <span>Morphology and niche</span>
+          <span>Morphology &amp; niche</span>
           <span class="section-hint" data-ref="voice-meta"></span>
         </div>
         <div class="trait-grid" data-ref="traits"></div>
@@ -288,7 +289,8 @@ export class SpecimenInspector {
 
   private renderGenomeDetails(g: Genome): void {
     this.brainMetaEl.textContent = `${BRAIN_INPUTS} sensors, ${g.brain.hiddenCount} recurrent, ${BRAIN_OUTPUTS} motors`;
-    this.voiceMetaEl.textContent = formatCallLabel(g);
+    const osmotic = computeOsmoticNiche(g);
+    this.voiceMetaEl.textContent = `${osmotic.label} ${osmotic.optimalPsu} PSU · ${formatCallLabel(g)}`;
     const prefC = Math.round(4 + g.preferredTemp * 44);
     this.traitsEl.innerHTML = [
       this.renderTrait('Segments', `${g.segmentCount}`, (g.segmentCount - 2) / 5),

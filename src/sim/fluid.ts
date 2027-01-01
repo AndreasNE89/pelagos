@@ -2,6 +2,7 @@ import {
   CurrentProfile,
   FLUID_COLS,
   FLUID_ROWS,
+  Genome,
   WORLD_HEIGHT,
   WORLD_WIDTH,
 } from './types';
@@ -17,6 +18,7 @@ export interface ScalarSampleOut {
   pheromoneA: number;
   pheromoneB: number;
   temp: number;
+  salinity?: number;
 }
 
 export interface CreatureFluidEnv {
@@ -27,10 +29,51 @@ export interface CreatureFluidEnv {
   pheromoneA: number;
   pheromoneB: number;
   temp: number;
+  salinity?: number;
   gradNx: number;
   gradNy: number;
   gradAx: number;
   gradAy: number;
+}
+
+export interface OsmoticNiche {
+  optimalSalinity: number;
+  tolerance: number;
+  optimalPsu: number;
+  label: 'Brackish' | 'Marine' | 'Halophile' | 'Euryhaline';
+}
+
+/** Zero-allocation helper computing heritable osmotic optimum (0.16..0.86) from existing genome genes. */
+export function computeOsmoticOptimal(g: Genome): number {
+  return clamp(
+    0.24 + g.membraneAlpha * 0.32 + g.spineArmor * 0.22 + (g.preferredTemp - 0.3) * 0.18,
+    0.16,
+    0.86
+  );
+}
+
+/** Zero-allocation helper computing heritable salinity tolerance bandwidth from existing genome genes. */
+export function computeOsmoticTolerance(g: Genome): number {
+  return 0.21 + (1 - g.iridescence * 0.35) * 0.14;
+}
+
+/**
+ * Derive an organism's heritable osmotic niche purely from existing PLG1 genome traits
+ * (100% backward-compatible with saved DNA strings and biosphere snapshots).
+ */
+export function computeOsmoticNiche(g: Genome): OsmoticNiche {
+  const optimalSalinity = computeOsmoticOptimal(g);
+  const tolerance = computeOsmoticTolerance(g);
+  const optimalPsu = Math.round(5 + optimalSalinity * 60);
+  const label: OsmoticNiche['label'] =
+    tolerance >= 0.32
+      ? 'Euryhaline'
+      : optimalSalinity < 0.38
+        ? 'Brackish'
+        : optimalSalinity > 0.62
+          ? 'Halophile'
+          : 'Marine';
+  return { optimalSalinity, tolerance, optimalPsu, label };
 }
 
 const NO_EROSION: Readonly<{ eroded: boolean; nutrientReleased: number }> = Object.freeze({
@@ -65,7 +108,7 @@ export class FluidField {
   private div: Float32Array;
   private p: Float32Array;
 
-  // Coupled biochemical & thermal scalar fields
+  // Coupled biochemical, thermal & thermohaline scalar fields
   nutrients: Float32Array;
   private nutrients0: Float32Array;
   pheromoneA: Float32Array;
@@ -74,6 +117,8 @@ export class FluidField {
   private pheromoneB0: Float32Array;
   temp: Float32Array;
   private temp0: Float32Array;
+  salinity: Float32Array;
+  private salinity0: Float32Array;
 
   // Solid obstacle mask (0 = fluid, 1 = solid rock) + smooth density field + living shoreline biofilm
   solid: Uint8Array;
@@ -89,6 +134,8 @@ export class FluidField {
   // Cached global stats
   meanKineticEnergy = 0;
   meanNutrients = 0;
+  meanSalinity = 0.5;
+  haloclineContrast = 0;
 
   constructor(cols = FLUID_COLS, rows = FLUID_ROWS) {
     this.cols = cols;
@@ -113,15 +160,17 @@ export class FluidField {
     this.pheromoneB0 = new Float32Array(this.size);
     this.temp = new Float32Array(this.size);
     this.temp0 = new Float32Array(this.size);
+    this.salinity = new Float32Array(this.size);
+    this.salinity0 = new Float32Array(this.size);
     this.solid = new Uint8Array(this.size);
     this.solidDensity = new Float32Array(this.size);
     this.biofilm = new Float32Array(this.size);
     this.solidScratch = new Float32Array(this.size);
 
-    this.reset(0.26);
+    this.reset(0.26, 0.5);
   }
 
-  reset(ambientTemp = 0.26): void {
+  reset(ambientTemp = 0.26, ambientSalinity = 0.5): void {
     this.u.fill(0);
     this.v.fill(0);
     this.u0.fill(0);
@@ -137,6 +186,8 @@ export class FluidField {
     this.pheromoneB0.fill(0);
     this.temp.fill(ambientTemp);
     this.temp0.fill(ambientTemp);
+    this.salinity.fill(ambientSalinity);
+    this.salinity0.fill(ambientSalinity);
     this.solid.fill(0);
     this.solidDensity.fill(0);
     this.biofilm.fill(0);
@@ -146,6 +197,8 @@ export class FluidField {
     this.reefCoveragePct = 0;
     this.meanKineticEnergy = 0;
     this.meanNutrients = 0.42;
+    this.meanSalinity = ambientSalinity;
+    this.haloclineContrast = 0;
   }
 
   idx(i: number, j: number): number {
@@ -160,7 +213,7 @@ export class FluidField {
     return (wy / WORLD_HEIGHT) * this.rows - 0.5;
   }
 
-  /** Advance fluid momentum, pressure projection, vorticity, thermal buoyancy, and scalar chemistry. */
+  /** Advance fluid momentum, pressure projection, vorticity, thermohaline buoyancy, and scalar chemistry. */
   step(
     dt: number,
     viscosity: number,
@@ -170,14 +223,16 @@ export class FluidField {
     sunlightWest: number,
     sunlightEast: number,
     nutrientRegen: number,
-    simTime: number
+    simTime: number,
+    ambientSalinity = 0.5,
+    haloclineStrength = 0
   ): void {
     const cols = this.cols;
     const rows = this.rows;
     const solid = this.solid;
 
-    // 1. Background oceanic currents + Boussinesq thermal buoyancy
-    this.applyForcing(dt, ambientTemp, currentProfile, simTime);
+    // 1. Background oceanic currents + Boussinesq thermohaline buoyancy
+    this.applyForcing(dt, ambientTemp, currentProfile, simTime, ambientSalinity);
 
     // 2. Vorticity confinement (preserves swirling wakes and counter-rotating eddies)
     if (vorticityStrength > 0.001) {
@@ -209,35 +264,50 @@ export class FluidField {
     // 6. Second divergence-free projection (Stable Fluids guarantee)
     this.project(9);
 
-    // 7. Fused single-backtrace Semi-Lagrangian advection across all 4 biochemical & thermal scalar fields
+    // 7. Fused single-backtrace Semi-Lagrangian advection across all 5 biochemical, thermal & salinity fields
     this.nutrients0.set(this.nutrients);
     this.pheromoneA0.set(this.pheromoneA);
     this.pheromoneB0.set(this.pheromoneB);
     this.temp0.set(this.temp);
-    this.advectFourScalars(dt);
+    this.salinity0.set(this.salinity);
+    this.advectFiveScalars(dt);
 
-    // 8. Diffuse + phototrophic nutrient regeneration + chemical decay + thermal relaxation
+    // 8. Diffuse + phototrophic nutrient regeneration + chemical decay + thermal & salinity dynamics
     const nDiff = 0.06 * dt;
     const pDiff = 0.14 * dt;
     const tDiff = 0.16 * dt;
+    const sDiff = 0.025 * dt; // Salt diffuses much slower than heat (enables double-diffusive plumes & persistent brine pools)
     const decayA = Math.exp(-0.28 * dt);
     const decayB = Math.exp(-0.48 * dt);
     const tempRelax = 1 - Math.exp(-0.18 * dt);
+    const haloReplenish = haloclineStrength > 0.001 ? clamp(haloclineStrength * 0.22 * dt, 0, 0.5) : 0;
 
     this.nutrients0.set(this.nutrients);
     this.pheromoneA0.set(this.pheromoneA);
     this.pheromoneB0.set(this.pheromoneB);
     this.temp0.set(this.temp);
+    this.salinity0.set(this.salinity);
 
     let sumKE = 0;
     let sumNutrients = 0;
+    let sumSalinity = 0;
     let openCells = 0;
+    let topSalSum = 0;
+    let topSalCount = 0;
+    let botSalSum = 0;
+    let botSalCount = 0;
     const halfCols = cols * 0.5;
+    const thirdRows = Math.floor(rows / 3);
+    const botThirdStart = rows - thirdRows;
 
     for (let j = 1; j < rows - 1; j++) {
       const rowOff = j * cols;
       // Subtle vertical illumination gradient (top water receives slightly more light)
       const depthFactor = 1.08 - 0.24 * (j / rows);
+      const isSurfaceBand = j <= 3;
+      const isFloorBand = j >= rows - 4;
+      const inTopThird = j < thirdRows;
+      const inBotThird = j >= botThirdStart;
       for (let i = 1; i < cols - 1; i++) {
         const k = rowOff + i;
         if (solid[k]) {
@@ -245,6 +315,7 @@ export class FluidField {
           this.pheromoneA[k] = 0;
           this.pheromoneB[k] = 0;
           this.temp[k] = ambientTemp;
+          this.salinity[k] = ambientSalinity;
           continue;
         }
         openCells++;
@@ -254,6 +325,7 @@ export class FluidField {
         let aSum = 0;
         let bSum = 0;
         let tSum = 0;
+        let sSum = 0;
         let count = 0;
 
         const kL = k - 1;
@@ -266,6 +338,7 @@ export class FluidField {
           aSum += this.pheromoneA0[kL];
           bSum += this.pheromoneB0[kL];
           tSum += this.temp0[kL];
+          sSum += this.salinity0[kL];
           count++;
         }
         if (!solid[kR]) {
@@ -273,6 +346,7 @@ export class FluidField {
           aSum += this.pheromoneA0[kR];
           bSum += this.pheromoneB0[kR];
           tSum += this.temp0[kR];
+          sSum += this.salinity0[kR];
           count++;
         }
         if (!solid[kU]) {
@@ -280,6 +354,7 @@ export class FluidField {
           aSum += this.pheromoneA0[kU];
           bSum += this.pheromoneB0[kU];
           tSum += this.temp0[kU];
+          sSum += this.salinity0[kU];
           count++;
         }
         if (!solid[kD]) {
@@ -287,6 +362,7 @@ export class FluidField {
           aSum += this.pheromoneA0[kD];
           bSum += this.pheromoneB0[kD];
           tSum += this.temp0[kD];
+          sSum += this.salinity0[kD];
           count++;
         }
 
@@ -294,6 +370,7 @@ export class FluidField {
         const cA = this.pheromoneA0[k];
         const cB = this.pheromoneB0[k];
         const cT = this.temp0[k];
+        const cS = this.salinity0[k];
 
         // Living algae biofilm grows organically along open water cells bordering basalt reefs!
         const touchesRock = solid[kL] || solid[kR] || solid[kU] || solid[kD];
@@ -335,10 +412,29 @@ export class FluidField {
         nextT += (ambientTemp - nextT) * tempRelax;
         this.temp[k] = clamp(nextT, 0.02, 1.0);
 
+        let nextS = count > 0 ? cS + sDiff * (sSum - count * cS) : cS;
+        if (haloReplenish > 0) {
+          if (isSurfaceBand) {
+            nextS += (0.22 - nextS) * haloReplenish;
+          } else if (isFloorBand) {
+            nextS += (0.88 - nextS) * haloReplenish;
+          }
+        }
+        nextS = clamp(nextS, 0.05, 0.98);
+        this.salinity[k] = nextS;
+
         const ux = this.u[k];
         const vy = this.v[k];
         sumKE += 0.5 * (ux * ux + vy * vy);
         sumNutrients += nextN;
+        sumSalinity += nextS;
+        if (inTopThird) {
+          topSalSum += nextS;
+          topSalCount++;
+        } else if (inBotThird) {
+          botSalSum += nextS;
+          botSalCount++;
+        }
       }
     }
 
@@ -346,24 +442,31 @@ export class FluidField {
     this.applyScalarBoundaries(this.pheromoneA);
     this.applyScalarBoundaries(this.pheromoneB);
     this.applyScalarBoundaries(this.temp);
+    this.applyScalarBoundaries(this.salinity);
 
     // Refresh vorticity array for hydrodynamic rendering & organism shear sensors
     this.computeCurl();
 
     this.meanKineticEnergy = openCells > 0 ? sumKE / openCells : 0;
     this.meanNutrients = openCells > 0 ? sumNutrients / openCells : 0;
+    this.meanSalinity = openCells > 0 ? sumSalinity / openCells : ambientSalinity;
+    const topMean = topSalCount > 0 ? topSalSum / topSalCount : this.meanSalinity;
+    const botMean = botSalCount > 0 ? botSalSum / botSalCount : this.meanSalinity;
+    this.haloclineContrast = botMean - topMean;
   }
 
   private applyForcing(
     dt: number,
     ambientTemp: number,
     profile: CurrentProfile,
-    simTime: number
+    simTime: number,
+    ambientSalinity = 0.5
   ): void {
     const cols = this.cols;
     const rows = this.rows;
     const solid = this.solid;
     const buoyancyGain = 95.0 * dt;
+    const halineGain = 48.0 * dt;
 
     for (let j = 1; j < rows - 1; j++) {
       const ny = (j + 0.5) / rows - 0.5; // -0.5..0.5
@@ -376,6 +479,12 @@ export class FluidField {
         const dT = this.temp[k] - ambientTemp;
         if (Math.abs(dT) > 0.005) {
           this.v[k] -= dT * buoyancyGain;
+        }
+
+        // Haline buoyancy: denser salty water sinks (+y), fresher brackish water rises (-y)
+        const dS = this.salinity[k] - ambientSalinity;
+        if (Math.abs(dS) > 0.005) {
+          this.v[k] += dS * halineGain;
         }
 
         // Background oceanic currents
@@ -613,9 +722,9 @@ export class FluidField {
 
   /**
    * Fused semi-Lagrangian advection computing the fluid backtrace ONCE per cell
-   * and interpolating nutrients, pheromoneA, pheromoneB, and temperature together (~65% less work).
+   * and interpolating nutrients, pheromoneA, pheromoneB, temperature, and salinity together.
    */
-  private advectFourScalars(dt: number): void {
+  private advectFiveScalars(dt: number): void {
     const cols = this.cols;
     const rows = this.rows;
     const solid = this.solid;
@@ -625,10 +734,12 @@ export class FluidField {
     const aSrc = this.pheromoneA0;
     const bSrc = this.pheromoneB0;
     const tSrc = this.temp0;
+    const sSrc = this.salinity0;
     const nDst = this.nutrients;
     const aDst = this.pheromoneA;
     const bDst = this.pheromoneB;
     const tDst = this.temp;
+    const sDst = this.salinity;
 
     const dtX = dt / this.cellW;
     const dtY = dt / this.cellH;
@@ -644,6 +755,7 @@ export class FluidField {
           aDst[k] = 0;
           bDst[k] = 0;
           tDst[k] = 0;
+          sDst[k] = sSrc[k];
           continue;
         }
         let x = i - velU[k] * dtX;
@@ -704,6 +816,12 @@ export class FluidField {
           (s10 ? tSrc[k] : tSrc[k10]) * w10 +
           (s01 ? tSrc[k] : tSrc[k01]) * w01 +
           (s11 ? tSrc[k] : tSrc[k11]) * w11;
+
+        sDst[k] =
+          (s00 ? sSrc[k] : sSrc[k00]) * w00 +
+          (s10 ? sSrc[k] : sSrc[k10]) * w10 +
+          (s01 ? sSrc[k] : sSrc[k01]) * w01 +
+          (s11 ? sSrc[k] : sSrc[k11]) * w11;
       }
     }
 
@@ -711,6 +829,7 @@ export class FluidField {
     this.applyScalarBoundaries(aDst);
     this.applyScalarBoundaries(bDst);
     this.applyScalarBoundaries(tDst);
+    this.applyScalarBoundaries(sDst);
   }
 
   private applyVelocityBoundaries(): void {
@@ -811,6 +930,11 @@ export class FluidField {
     out.pheromoneA = this.sampleBilinear(this.pheromoneA, wx, wy);
     out.pheromoneB = this.sampleBilinear(this.pheromoneB, wx, wy);
     out.temp = this.sampleBilinear(this.temp, wx, wy);
+    out.salinity = this.sampleBilinear(this.salinity, wx, wy);
+  }
+
+  sampleSalinity(wx: number, wy: number): number {
+    return this.sampleBilinear(this.salinity, wx, wy);
   }
 
   sampleFieldGradient(field: Float32Array, wx: number, wy: number, out: Vec2Out): void {
@@ -865,6 +989,11 @@ export class FluidField {
       this.pheromoneB[k11] * w11;
     out.temp =
       this.temp[k00] * w00 + this.temp[k10] * w10 + this.temp[k01] * w01 + this.temp[k11] * w11;
+    out.salinity =
+      this.salinity[k00] * w00 +
+      this.salinity[k10] * w10 +
+      this.salinity[k01] * w01 +
+      this.salinity[k11] * w11;
 
     // Central differences directly on cell neighbors around (i0, j0) -> zero extra worldToGrid calls
     const ci = clamp(Math.round(gx), 1, cols - 2);
@@ -943,6 +1072,94 @@ export class FluidField {
 
   addPheromoneB(wx: number, wy: number, amount: number, radius: number): void {
     this.addScalar(this.pheromoneB, wx, wy, amount, radius, 1.8);
+  }
+
+  /** Inject a localized salinity perturbation (+delta = hypersaline brine, -delta = brackish freshwater). */
+  addSalinity(wx: number, wy: number, delta: number, radius: number): void {
+    const cx = this.worldToGridX(wx);
+    const cy = this.worldToGridY(wy);
+    const radCells = Math.max(0.9, radius / this.cellW);
+    const rCeil = Math.ceil(radCells);
+    const iMin = Math.max(1, Math.floor(cx - rCeil));
+    const iMax = Math.min(this.cols - 2, Math.ceil(cx + rCeil));
+    const jMin = Math.max(1, Math.floor(cy - rCeil));
+    const jMax = Math.min(this.rows - 2, Math.ceil(cy + rCeil));
+    const inv2Sigma2 = 1 / (2 * Math.max(0.35, radCells * 0.55) ** 2);
+
+    for (let j = jMin; j <= jMax; j++) {
+      const dy = j - cy;
+      const rowOff = j * this.cols;
+      for (let i = iMin; i <= iMax; i++) {
+        const k = rowOff + i;
+        if (this.solid[k]) continue;
+        const dx = i - cx;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > radCells * radCells * 1.44) continue;
+        const w = Math.exp(-d2 * inv2Sigma2);
+        this.salinity[k] = clamp(this.salinity[k] + delta * w, 0.05, 0.98);
+      }
+    }
+  }
+
+  /** Establish a smooth vertical halocline transition between brackish surface water and deep hypersaline brine. */
+  setSalinityStratification(surfaceSal: number, deepSal: number, haloclineYNorm = 0.56): void {
+    const cols = this.cols;
+    const rows = this.rows;
+    const sTop = clamp(surfaceSal, 0.05, 0.98);
+    const sBot = clamp(deepSal, 0.05, 0.98);
+    for (let j = 0; j < rows; j++) {
+      const ny = (j + 0.5) / rows;
+      const blend = 0.5 * (1 + Math.tanh((ny - haloclineYNorm) / 0.075));
+      const val = clamp(sTop + (sBot - sTop) * blend, 0.05, 0.98);
+      const rowOff = j * cols;
+      for (let i = 0; i < cols; i++) {
+        const k = rowOff + i;
+        this.salinity[k] = val;
+        this.salinity0[k] = val;
+      }
+    }
+    this.updateSalinityStats();
+  }
+
+  /** Recompute global mean salinity and bottom-vs-top third halocline contrast. */
+  updateSalinityStats(): void {
+    const cols = this.cols;
+    const rows = this.rows;
+    const solid = this.solid;
+    const sal = this.salinity;
+    const thirdRows = Math.floor(rows / 3);
+    const botThirdStart = rows - thirdRows;
+
+    let sum = 0;
+    let open = 0;
+    let topSum = 0;
+    let topN = 0;
+    let botSum = 0;
+    let botN = 0;
+
+    for (let j = 1; j < rows - 1; j++) {
+      const rowOff = j * cols;
+      const inTop = j < thirdRows;
+      const inBot = j >= botThirdStart;
+      for (let i = 1; i < cols - 1; i++) {
+        const k = rowOff + i;
+        if (solid[k]) continue;
+        const s = sal[k];
+        sum += s;
+        open++;
+        if (inTop) {
+          topSum += s;
+          topN++;
+        } else if (inBot) {
+          botSum += s;
+          botN++;
+        }
+      }
+    }
+    this.meanSalinity = open > 0 ? sum / open : 0.5;
+    const topMean = topN > 0 ? topSum / topN : this.meanSalinity;
+    const botMean = botN > 0 ? botSum / botN : this.meanSalinity;
+    this.haloclineContrast = botMean - topMean;
   }
 
   addHeat(wx: number, wy: number, targetTemp: number, strength: number, radius: number): void {

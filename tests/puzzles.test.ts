@@ -3,7 +3,9 @@ import { PelagosWorld } from '../src/sim/world';
 import {
   PUZZLES,
   computePuzzleStars,
+  getDailyPuzzle,
   getPuzzleById,
+  isDailyPuzzleId,
   measureZoneMeanField,
 } from '../src/sim/puzzles';
 import { executeWorldCommand } from '../src/sim/commandRunner';
@@ -11,6 +13,8 @@ import { createArchetypeGenome } from '../src/sim/genome';
 import { createFrameBuffers, packWorldFrame } from '../src/sim/framePacker';
 import { SimClient, sanitizeStalePuzzleFrame } from '../src/sim/simClient';
 import {
+  getDailyDateKey,
+  getDailyStreak,
   getSolvedCount,
   getTotalStars,
   loadTrialProgress,
@@ -120,9 +124,9 @@ describe('Pelagos Field Trials Puzzle Campaign', () => {
     expect(world.puzzlePacket?.toolCharges.jet).toBe(2);
   });
 
-  it('registers all 10 campaign field trials with unique ids', () => {
-    expect(PUZZLES.length).toBe(10);
-    expect(new Set(PUZZLES.map((p) => p.id)).size).toBe(10);
+  it('registers all 11 campaign field trials with unique ids', () => {
+    expect(PUZZLES.length).toBe(11);
+    expect(new Set(PUZZLES.map((p) => p.id)).size).toBe(11);
   });
 
   it.each(PUZZLES.map((p) => [p.id, p] as const))(
@@ -328,6 +332,145 @@ describe('Pelagos Field Trials Puzzle Campaign', () => {
     expect(world.puzzlePacket?.status).toBe('won');
     expect(world.totalReefEchoes).toBeGreaterThanOrEqual(6);
     expect(world.puzzlePacket?.starsEarned).toBeGreaterThanOrEqual(2);
+  });
+
+  it('Trial 11 (Halocline Crossing) is cleanly solvable with deep vents and upward jets', () => {
+    const world = new PelagosWorld();
+    world.loadPuzzle(getPuzzleById('halocline-crossing'));
+    expect(world.fluid.haloclineContrast).toBeGreaterThan(0.5);
+
+    // Place 2 deep hydrothermal vents and aim 2 upward jets through the halocline
+    executeWorldCommand(world, { type: 'ventToggle', x: 640, y: 780 }, noopHooks);
+    executeWorldCommand(world, { type: 'ventToggle', x: 960, y: 780 }, noopHooks);
+    executeWorldCommand(world, { type: 'jetAdd', x: 740, y: 640, angle: -Math.PI / 2, strength: 1.8, radius: 68 }, noopHooks);
+    executeWorldCommand(world, { type: 'jetAdd', x: 860, y: 640, angle: -Math.PI / 2, strength: 1.8, radius: 68 }, noopHooks);
+    stepUntilDone(world, 720);
+
+    expect(world.puzzlePacket?.status).toBe('won');
+    expect(world.puzzlePacket?.starsEarned).toBeGreaterThanOrEqual(2);
+  });
+
+  it('generates deterministic Daily Procedural Trials rotating across all 4 archetypes', () => {
+    const dates = ['2027-03-10', '2027-03-11', '2027-03-12', '2027-03-13'] as const;
+    const dailies = dates.map((d) => getDailyPuzzle(d));
+
+    // Determinism: repeating same date yields identical id, seed, title, and zone coordinates
+    const again = getDailyPuzzle('2027-03-10');
+    expect(again.id).toBe(dailies[0].id);
+    expect(again.seed).toBe(dailies[0].seed);
+    expect(again.title).toBe(dailies[0].title);
+    expect(again.zones).toEqual(dailies[0].zones);
+
+    // ID helper & resolver
+    expect(isDailyPuzzleId('daily-2027-03-10')).toBe(true);
+    expect(isDailyPuzzleId('current-shepherd')).toBe(false);
+    expect(isDailyPuzzleId('daily-bad')).toBe(false);
+    expect(getPuzzleById('daily-2027-03-10').seed).toBe(dailies[0].seed);
+
+    // 4 consecutive dates cover all 4 distinct procedural archetypes
+    const titles = new Set(dailies.map((p) => p.title));
+    expect(titles).toEqual(
+      new Set(['Current Channel', 'Abyssal Thermal', 'Halocline Overturn', 'Echo Basin'])
+    );
+
+    // Packet carries isDaily & dateKey metadata cleanly
+    const w = new PelagosWorld();
+    w.loadPuzzle(dailies[0]);
+    expect(w.puzzlePacket?.isDaily).toBe(true);
+    expect(w.puzzlePacket?.dateKey).toBe('2027-03-10');
+  });
+
+  it.each(['2027-03-10', '2027-03-11', '2027-03-12', '2027-03-13'] as const)(
+    'Daily Procedural Trial %s does not auto-win passively across full timeLimitTicks',
+    (dateKey) => {
+      const daily = getDailyPuzzle(dateKey);
+      const world = new PelagosWorld();
+      world.loadPuzzle(daily);
+      stepUntilDone(world, daily.timeLimitTicks);
+      expect(
+        world.puzzleRuntime?.status,
+        `Daily "${daily.id}" (${daily.title}) must fail without player input`
+      ).toBe('failed');
+    },
+    30000
+  );
+
+  it('all 4 Daily Procedural Trial archetypes are deterministically solvable', () => {
+    const dates = ['2027-03-10', '2027-03-11', '2027-03-12', '2027-03-13'] as const;
+    for (const dateKey of dates) {
+      const daily = getDailyPuzzle(dateKey);
+      const world = new PelagosWorld();
+      world.loadPuzzle(daily);
+      const z = daily.zones[0];
+
+      if (daily.title === 'Current Channel') {
+        executeWorldCommand(world, { type: 'jetAdd', x: z.x - 680, y: z.y, angle: 0, strength: 1.8, radius: 66 }, noopHooks);
+        executeWorldCommand(world, { type: 'jetAdd', x: z.x - 360, y: z.y, angle: 0, strength: 1.8, radius: 66 }, noopHooks);
+        stepUntilDone(world, daily.timeLimitTicks);
+      } else if (daily.title === 'Abyssal Thermal') {
+        executeWorldCommand(world, { type: 'ventToggle', x: z.x - 70, y: z.y + 125 }, noopHooks);
+        executeWorldCommand(world, { type: 'ventToggle', x: z.x + 70, y: z.y + 125 }, noopHooks);
+        stepUntilDone(world, daily.timeLimitTicks);
+      } else if (daily.title === 'Halocline Overturn') {
+        executeWorldCommand(world, { type: 'ventToggle', x: z.x - 140, y: 780 }, noopHooks);
+        executeWorldCommand(world, { type: 'ventToggle', x: z.x + 140, y: 780 }, noopHooks);
+        executeWorldCommand(world, { type: 'jetAdd', x: z.x - 60, y: 640, angle: -Math.PI / 2, strength: 1.8, radius: 68 }, noopHooks);
+        executeWorldCommand(world, { type: 'jetAdd', x: z.x + 60, y: 640, angle: -Math.PI / 2, strength: 1.8, radius: 68 }, noopHooks);
+        stepUntilDone(world, daily.timeLimitTicks);
+      } else {
+        // Echo Basin
+        executeWorldCommand(world, { type: 'puzzleStrokeStart', tool: 'rock' }, noopHooks);
+        executeWorldCommand(world, { type: 'rockLine', x0: z.x - 180, y0: z.y - 160, x1: z.x - 180, y1: z.y + 160, radius: 28, solid: true }, noopHooks);
+        executeWorldCommand(world, { type: 'puzzleStrokeStart', tool: 'rock' }, noopHooks);
+        executeWorldCommand(world, { type: 'rockLine', x0: z.x + 180, y0: z.y - 160, x1: z.x + 180, y1: z.y + 160, radius: 28, solid: true }, noopHooks);
+        executeWorldCommand(world, { type: 'sonarPing', x: z.x, y: z.y }, noopHooks);
+        stepUntilDone(world, 45);
+        if (world.puzzleRuntime?.status === 'playing') {
+          executeWorldCommand(world, { type: 'sonarPing', x: z.x, y: z.y }, noopHooks);
+          stepUntilDone(world, 140);
+        }
+      }
+
+      expect(world.puzzlePacket?.status, `Daily archetype "${daily.title}" (${dateKey}) should be solvable`).toBe('won');
+    }
+  }, 25000);
+
+  it('computes Daily Trial streaks accurately across today, yesterday continuation, month rollovers, and malformed keys', () => {
+    expect(getDailyDateKey(new Date(2027, 2, 5))).toBe('2027-03-05');
+    expect(getDailyStreak({}, '2027-03-05')).toBe(0);
+
+    const rec = { stars: 3, bestTicks: 200, bestActions: 2, solvedAt: 1000 };
+
+    // Solved today only -> 1
+    expect(getDailyStreak({ 'daily-2027-03-01': rec }, '2027-03-01')).toBe(1);
+
+    // Consecutive across month boundary (Feb 27, Feb 28, Mar 1) -> 3
+    const acrossMonth = {
+      'daily-2027-02-27': rec,
+      'daily-2027-02-28': rec,
+      'daily-2027-03-01': rec,
+      'current-shepherd': rec,
+    };
+    expect(getDailyStreak(acrossMonth, '2027-03-01')).toBe(3);
+
+    // Today not solved yet, yesterday & day before solved -> streak continues (2)
+    expect(
+      getDailyStreak(
+        {
+          'daily-2027-02-28': rec,
+          'daily-2027-03-01': rec,
+        },
+        '2027-03-02'
+      )
+    ).toBe(2);
+
+    // Broken streak (last solve 2 days ago) -> 0
+    expect(getDailyStreak({ 'daily-2027-02-28': rec }, '2027-03-02')).toBe(0);
+
+    // Malformed todayKey & invalid calendar dates return 0 safely
+    expect(getDailyStreak(acrossMonth, '2027-02-30')).toBe(0);
+    expect(getDailyStreak(acrossMonth, 'not-a-date')).toBe(0);
+    expect(getDailyStreak(acrossMonth, '__proto__')).toBe(0);
   });
 
   it('paused Reef wiggle on Trial 4 does not advance sustainTicks or win at tick 0, and paused refreshes do not decay sustain', () => {

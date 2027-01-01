@@ -28,11 +28,11 @@ out vec4 fragColor;
 
 uniform sampler2D uFieldA; // R: nutrients, G: pherA, B: pherB, A: temp
 uniform sampler2D uFieldB; // R: uVel, G: vVel, B: curl, A: solidMask
-uniform sampler2D uBiofilm; // R: shoreline algae biofilm (0..1)
+uniform sampler2D uBiofilm; // R: shoreline algae biofilm (0..1), G: salinity (0..1)
 uniform vec4 uWorldRect;   // u0, v0, u1, v1 in [0..1] world space
 uniform vec2 uGridSize;
 uniform float uTime;
-uniform int uMode;         // 0 darkfield, 1 fluorescence, 2 hydrodynamics, 3 thermal
+uniform int uMode;         // 0 darkfield, 1 fluorescence, 2 hydrodynamics, 3 thermal, 4 halocline
 uniform float uSunWest;
 uniform float uSunEast;
 
@@ -106,6 +106,21 @@ vec3 thermalRamp(float t) {
   if (t < 0.68) return mix(c2, c3, (t - 0.44) / 0.24);
   if (t < 0.88) return mix(c3, c4, (t - 0.68) / 0.20);
   return mix(c4, c5, (t - 0.88) / 0.12);
+}
+
+vec3 haloclineRamp(float s) {
+  s = clamp(s, 0.0, 1.0);
+  vec3 c0 = vec3(0.24, 0.78, 0.80); // glacial brackish aqua
+  vec3 c1 = vec3(0.10, 0.44, 0.56); // coastal teal
+  vec3 c2 = vec3(0.06, 0.18, 0.36); // pelagic marine sapphire
+  vec3 c3 = vec3(0.32, 0.16, 0.48); // deep pycnocline amethyst
+  vec3 c4 = vec3(0.84, 0.54, 0.30); // hypersaline brine amber
+  vec3 c5 = vec3(0.98, 0.84, 0.58); // saturated brine shimmer
+  if (s < 0.26) return mix(c0, c1, s / 0.26);
+  if (s < 0.50) return mix(c1, c2, (s - 0.26) / 0.24);
+  if (s < 0.72) return mix(c2, c3, (s - 0.50) / 0.22);
+  if (s < 0.90) return mix(c3, c4, (s - 0.72) / 0.18);
+  return mix(c4, c5, (s - 0.90) / 0.10);
 }
 
 void main() {
@@ -187,6 +202,18 @@ void main() {
     float fil = fbm(opticalUv * vec2(22.0, 13.0) - vel * 0.9 + vec2(uTime * 0.18, -uTime * 0.12));
     vec3 shearTint = mix(vec3(0.08, 0.21, 0.28), vec3(0.16, 0.25, 0.30), smoothstep(0.25, 1.2, abs(curl)));
     col += shearTint * eddyGlow * smoothstep(0.45, 0.82, fil) * 0.23;
+
+    // Delicate refractive halocline interface shimmer & deep hypersaline brine density tint
+    float sal = sampleSmooth(uBiofilm, opticalUv).g;
+    vec2 hPx = vec2(0.0, 1.35 / uGridSize.y);
+    float dSalY = abs(sampleSmooth(uBiofilm, opticalUv + hPx).g - sampleSmooth(uBiofilm, opticalUv - hPx).g);
+    float haloShimmer = smoothstep(0.028, 0.15, dSalY);
+    if (haloShimmer > 0.005) {
+      float wave = 0.7 + 0.3 * sin(uv.x * 54.0 - uTime * 2.1 + vel.x * 3.0);
+      col += vec3(0.38, 0.64, 0.78) * haloShimmer * wave * 0.44;
+    }
+    float brinePool = smoothstep(0.64, 0.92, sal);
+    col = mix(col, col + vec3(0.09, 0.04, 0.14), brinePool * 0.45);
   } else if (uMode == 1) {
     // FLUORESCENCE SPECTROSCOPY (vivid chemical & metabolic assay)
     col = vec3(0.015, 0.022, 0.055);
@@ -234,13 +261,33 @@ void main() {
     float vortexEye = smoothstep(0.45, 1.45, abs(smoothCurl));
     vec3 eyeTint = mix(vec3(0.72, 0.92, 0.96), vec3(0.96, 0.80, 0.56), smoothstep(-0.35, 0.35, -smoothCurl));
     col += eyeTint * vortexEye * 0.18;
-  } else {
+  } else if (uMode == 3) {
     // THERMAL INFRARED THERMOGRAPHY
     col = thermalRamp(temp) * 0.88;
     // Crisp isotherm contour bands
     float iso = abs(fract(temp * 14.0) - 0.5);
     float line = smoothstep(0.055, 0.012, iso);
     col = mix(col, col + vec3(0.22, 0.22, 0.18), line * 0.55);
+  } else {
+    // HALOCLINE SALINITY STRATIFICATION (oceanographic PSU ramp + isohalines + pycnocline shear glow)
+    float sal = sampleSmooth(uBiofilm, uv).g;
+    vec2 px = 1.2 / uGridSize;
+    float sL = sampleSmooth(uBiofilm, uv - vec2(px.x, 0.0)).g;
+    float sR = sampleSmooth(uBiofilm, uv + vec2(px.x, 0.0)).g;
+    float sU = sampleSmooth(uBiofilm, uv - vec2(0.0, px.y)).g;
+    float sD = sampleSmooth(uBiofilm, uv + vec2(0.0, px.y)).g;
+    float gradSal = length(vec2(sR - sL, sD - sU));
+
+    col = haloclineRamp(sal) * 0.88;
+    // Crisp isohaline contour bands
+    float iso = abs(fract(sal * 12.0) - 0.5);
+    float line = smoothstep(0.052, 0.012, iso);
+    col = mix(col, col + vec3(0.18, 0.24, 0.26), line * 0.46);
+
+    // Glowing refractive shear ribbon along the pycnocline interface
+    float pyc = smoothstep(0.032, 0.18, gradSal);
+    float shimmer = 0.78 + 0.22 * sin(uv.x * 42.0 - uTime * 2.4 + vel.x * 2.5);
+    col += vec3(0.76, 0.92, 0.96) * pyc * shimmer * 0.48;
   }
 
   // Sculpted volcanic basalt reef obstacles with organic FBM coastline perturbation & bevel lighting
@@ -340,7 +387,7 @@ export class WebGLFluidRenderer {
     this.rows = rows;
     this.bufA = new Uint8Array(cols * rows * 4);
     this.bufB = new Uint8Array(cols * rows * 4);
-    this.bufBio = new Uint8Array(cols * rows);
+    this.bufBio = new Uint8Array(cols * rows * 2);
     this.initGL();
   }
 
@@ -382,7 +429,7 @@ export class WebGLFluidRenderer {
     this.vao = gl.createVertexArray();
     this.texA = this.createFieldTexture(gl);
     this.texB = this.createFieldTexture(gl);
-    this.texBio = this.createSingleChannelTexture(gl);
+    this.texBio = this.createBioSalinityTexture(gl);
 
     this.uFieldALoc = gl.getUniformLocation(prog, 'uFieldA');
     this.uFieldBLoc = gl.getUniformLocation(prog, 'uFieldB');
@@ -429,7 +476,7 @@ export class WebGLFluidRenderer {
     return tex;
   }
 
-  private createSingleChannelTexture(gl: WebGL2RenderingContext): WebGLTexture {
+  private createBioSalinityTexture(gl: WebGL2RenderingContext): WebGLTexture {
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -440,11 +487,11 @@ export class WebGLFluidRenderer {
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
-      gl.R8,
+      gl.RG8,
       this.cols,
       this.rows,
       0,
-      gl.RED,
+      gl.RG,
       gl.UNSIGNED_BYTE,
       null
     );
@@ -479,7 +526,7 @@ export class WebGLFluidRenderer {
   }
 
   /**
-   * Render directly from pre-packed GPU RGBA8 + R8 buffers (zero-copy Web Worker path).
+   * Render directly from pre-packed GPU RGBA8 + RG8 buffers (zero-copy Web Worker path).
    */
   renderPacked(
     bufA: Uint8Array,
@@ -492,7 +539,7 @@ export class WebGLFluidRenderer {
     sunEast: number
   ): void {
     if (!this.gl || !this.program || !this.texA || !this.texB) {
-      this.renderFallbackPacked(bufA, bufB, mode);
+      this.renderFallbackPacked(bufA, bufB, bufBio, mode);
       return;
     }
 
@@ -515,7 +562,7 @@ export class WebGLFluidRenderer {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.texBio);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.cols, this.rows, gl.RED, gl.UNSIGNED_BYTE, bufBio);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.cols, this.rows, gl.RG, gl.UNSIGNED_BYTE, bufBio);
       gl.uniform1i(this.uBiofilmLoc, 2);
     }
 
@@ -524,7 +571,15 @@ export class WebGLFluidRenderer {
     gl.uniform2f(this.uGridSizeLoc, this.cols, this.rows);
     gl.uniform1f(this.uTimeLoc, timeSec);
     const modeIdx =
-      mode === 'darkfield' ? 0 : mode === 'fluorescence' ? 1 : mode === 'hydrodynamics' ? 2 : 3;
+      mode === 'darkfield'
+        ? 0
+        : mode === 'fluorescence'
+          ? 1
+          : mode === 'hydrodynamics'
+            ? 2
+            : mode === 'thermal'
+              ? 3
+              : 4;
     gl.uniform1i(this.uModeLoc, modeIdx);
     gl.uniform1f(this.uSunWestLoc, sunWest);
     gl.uniform1f(this.uSunEastLoc, sunEast);
@@ -532,18 +587,31 @@ export class WebGLFluidRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  private renderFallbackPacked(bufA: Uint8Array, bufB: Uint8Array, mode: OpticalMode): void {
+  private renderFallbackPacked(
+    bufA: Uint8Array,
+    bufB: Uint8Array,
+    bufBio: Uint8Array,
+    mode: OpticalMode
+  ): void {
     const ctx = this.fallback2d;
     if (!ctx) return;
-    ctx.fillStyle = mode === 'thermal' ? '#0b1526' : '#061018';
+    ctx.fillStyle = mode === 'thermal' ? '#0b1526' : mode === 'halocline' ? '#0c243a' : '#061018';
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
     const cw = this.canvas.width / this.cols;
     const ch = this.canvas.height / this.rows;
     for (let j = 0; j < this.rows; j++) {
       for (let i = 0; i < this.cols; i++) {
-        const o = (j * this.cols + i) << 2;
+        const idx = j * this.cols + i;
+        const o = idx << 2;
         if (bufB[o + 3] >= 128) {
           ctx.fillStyle = '#1b262f';
+          ctx.fillRect(i * cw, j * ch, cw + 1, ch + 1);
+        } else if (mode === 'halocline') {
+          const sal = bufBio[(idx << 1) + 1] / 255;
+          const r = Math.round(clamp((sal - 0.45) * 420, 18, 220));
+          const g = Math.round(clamp((1 - Math.abs(sal - 0.25) * 1.9) * 190, 38, 195));
+          const b = Math.round(clamp((1 - sal * 0.45) * 180, 65, 200));
+          ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
           ctx.fillRect(i * cw, j * ch, cw + 1, ch + 1);
         } else if (bufA[o] > 30) {
           const a = clamp((bufA[o] / 255) * 0.45, 0, 0.45);
@@ -557,7 +625,7 @@ export class WebGLFluidRenderer {
   private renderFallback(fluid: FluidField, mode: OpticalMode): void {
     const ctx = this.fallback2d;
     if (!ctx) return;
-    ctx.fillStyle = mode === 'thermal' ? '#0b1526' : '#061018';
+    ctx.fillStyle = mode === 'thermal' ? '#0b1526' : mode === 'halocline' ? '#0c243a' : '#061018';
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
     const cw = this.canvas.width / fluid.cols;
     const ch = this.canvas.height / fluid.rows;
@@ -566,6 +634,13 @@ export class WebGLFluidRenderer {
         const k = j * fluid.cols + i;
         if (fluid.solid[k]) {
           ctx.fillStyle = '#1b262f';
+          ctx.fillRect(i * cw, j * ch, cw + 1, ch + 1);
+        } else if (mode === 'halocline') {
+          const sal = fluid.salinity[k];
+          const r = Math.round(clamp((sal - 0.45) * 420, 18, 220));
+          const g = Math.round(clamp((1 - Math.abs(sal - 0.25) * 1.9) * 190, 38, 195));
+          const b = Math.round(clamp((1 - sal * 0.45) * 180, 65, 200));
+          ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
           ctx.fillRect(i * cw, j * ch, cw + 1, ch + 1);
         } else if (fluid.nutrients[k] > 0.25) {
           const a = clamp(fluid.nutrients[k] * 0.22, 0, 0.45);

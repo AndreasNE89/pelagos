@@ -39,7 +39,13 @@ import {
   senseAcousticWaves,
   stepAcousticWave,
 } from './acoustics';
-import { CreatureFluidEnv, FluidField, Vec2Out } from './fluid';
+import {
+  CreatureFluidEnv,
+  FluidField,
+  Vec2Out,
+  computeOsmoticOptimal,
+  computeOsmoticTolerance,
+} from './fluid';
 import { PRNG, clamp, wrapAngle } from './prng';
 import { stepBrain } from './brain';
 import {
@@ -83,6 +89,8 @@ export function createDefaultConfig(): WorldConfig {
     mutationRate: 0.22,
     ventIntensity: 1.0,
     ambientTemp: 0.26,
+    ambientSalinity: 0.5,
+    haloclineStrength: 0,
     nutrientRegen: 1.0,
     carryingCapacity: 170,
     westSunlightMultiplier: 1.0,
@@ -186,6 +194,7 @@ export class PelagosWorld {
     pheromoneA: 0,
     pheromoneB: 0,
     temp: 0.26,
+    salinity: 0.5,
     gradNx: 0,
     gradNy: 0,
     gradAx: 0,
@@ -237,7 +246,7 @@ export class PelagosWorld {
     this.scenarioId = scenario.id;
     this.rng = new PRNG(seed);
     this.config = { ...createDefaultConfig(), ...scenario.config };
-    this.fluid.reset(this.config.ambientTemp);
+    this.fluid.reset(this.config.ambientTemp, this.config.ambientSalinity);
     this.taxonomy.reset();
     this.ecology.reset();
     this.latestBulletin = null;
@@ -363,6 +372,52 @@ export class PelagosWorld {
           }
         }
       },
+      spawnHalophiles: (x, y, count, spread) => {
+        let cladeId: number | null = null;
+        const founderGenome = createArchetypeGenome('thermophile', this.rng);
+        founderGenome.membraneAlpha = this.rng.range(0.76, 0.85);
+        founderGenome.spineArmor = this.rng.range(0.64, 0.86);
+        founderGenome.preferredTemp = this.rng.range(0.45, 0.65);
+        founderGenome.tempTolerance = 0.34;
+        founderGenome.iridescence = this.rng.range(0.68, 0.92);
+        founderGenome.trophic = this.rng.range(0.22, 0.44);
+        founderGenome.hue = 286; // luminous abyssal amethyst-ochre halophile carapace
+        for (let i = 0; i < count; i++) {
+          let sx = x;
+          let sy = y;
+          for (let attempt = 0; attempt < 24; attempt++) {
+            const ang = this.rng.range(0, Math.PI * 2);
+            const r = Math.sqrt(this.rng.next()) * spread;
+            const cx = clamp(x + Math.cos(ang) * r, 36, WORLD_WIDTH - 36);
+            const cy = clamp(y + Math.sin(ang) * r, 36, WORLD_HEIGHT - 36);
+            if (!this.fluid.isSolidWorld(cx, cy)) {
+              sx = cx;
+              sy = cy;
+              break;
+            }
+          }
+          if (this.fluid.isSolidWorld(sx, sy)) continue;
+          if (cladeId === null) {
+            const clade = this.taxonomy.registerFounder(founderGenome, 0, 1, null);
+            cladeId = clade.id;
+            const c = this.createCreatureObject(founderGenome, sx, sy, cladeId, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.62, 0.88);
+            this.creatures.push(c);
+          } else {
+            const variant = mutateGenome(founderGenome, 0.06, this.rng);
+            variant.membraneAlpha = clamp(variant.membraneAlpha, 0.72, 0.85);
+            variant.spineArmor = clamp(variant.spineArmor, 0.58, 0.9);
+            variant.trophic = clamp(variant.trophic, 0.16, 0.48);
+            this.taxonomy.recordBirthInExisting(cladeId);
+            const c = this.createCreatureObject(variant, sx, sy, cladeId, null, 1);
+            c.energy = c.maxEnergy * this.rng.range(0.62, 0.88);
+            this.creatures.push(c);
+          }
+        }
+      },
+      setSalinityStratification: (surfaceSal, deepSal, haloclineYNorm = 0.56) => {
+        this.fluid.setSalinityStratification(surfaceSal, deepSal, haloclineYNorm);
+      },
     };
 
     scenario.setup(builder);
@@ -382,7 +437,9 @@ export class PelagosWorld {
         this.config.sunlight * this.config.westSunlightMultiplier * dLight,
         this.config.sunlight * this.config.eastSunlightMultiplier * dLight,
         this.config.nutrientRegen,
-        this.simTime
+        this.simTime,
+        this.config.ambientSalinity,
+        this.config.haloclineStrength
       );
       this.simTime += FIXED_DT;
     }
@@ -406,7 +463,7 @@ export class PelagosWorld {
     this.scenarioId = puzzle.id;
     this.rng = new PRNG(puzzle.seed);
     this.config = { ...createDefaultConfig(), ...puzzle.config };
-    this.fluid.reset(this.config.ambientTemp);
+    this.fluid.reset(this.config.ambientTemp, this.config.ambientSalinity);
     this.taxonomy.reset();
     this.ecology.reset();
     this.latestBulletin = null;
@@ -482,6 +539,19 @@ export class PelagosWorld {
             }
           }
         }
+      },
+      setVerticalRegionNutrients: (yMin, yMax, level) => {
+        for (let j = 0; j < this.fluid.rows; j++) {
+          const wy = (j + 0.5) * this.fluid.cellH;
+          if (wy < yMin || wy > yMax) continue;
+          const rowOff = j * this.fluid.cols;
+          for (let i = 0; i < this.fluid.cols; i++) {
+            this.fluid.nutrients[rowOff + i] = level;
+          }
+        }
+      },
+      setSalinityStratification: (surfaceSal, deepSal, haloclineYNorm = 0.56) => {
+        this.fluid.setSalinityStratification(surfaceSal, deepSal, haloclineYNorm);
       },
       spawnArchetype: (archetype, x, y, count, spread) => {
         for (let i = 0; i < count; i++) {
@@ -571,7 +641,9 @@ export class PelagosWorld {
         this.config.sunlight * this.config.westSunlightMultiplier,
         this.config.sunlight * this.config.eastSunlightMultiplier,
         this.config.nutrientRegen,
-        this.simTime
+        this.simTime,
+        this.config.ambientSalinity,
+        this.config.haloclineStrength
       );
       this.simTime += FIXED_DT;
     }
@@ -926,6 +998,12 @@ export class PelagosWorld {
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     const solidDensityB64 = btoa(bin);
 
+    let salBin = '';
+    for (let i = 0; i < this.fluid.size; i++) {
+      salBin += String.fromCharCode(Math.round(clamp(this.fluid.salinity[i], 0, 1) * 255));
+    }
+    const salinityB64 = btoa(salBin);
+
     return {
       version: 1,
       savedAt: Date.now(),
@@ -937,6 +1015,7 @@ export class PelagosWorld {
       vents: this.vents.map((v) => ({ ...v })),
       jets: this.jets.map((j) => ({ ...j })),
       solidDensityB64,
+      salinityB64,
       creatures: this.creatures.map((c) => ({
         x: Math.round(c.x * 10) / 10,
         y: Math.round(c.y * 10) / 10,
@@ -960,7 +1039,7 @@ export class PelagosWorld {
     }
     this.scenarioId = snap.scenarioId ?? 'tidepool-dawn';
     this.config = { ...createDefaultConfig(), ...snap.config };
-    this.fluid.reset(this.config.ambientTemp);
+    this.fluid.reset(this.config.ambientTemp, this.config.ambientSalinity);
     this.taxonomy.reset();
     this.ecology.reset();
     this.latestBulletin = null;
@@ -998,6 +1077,15 @@ export class PelagosWorld {
         this.fluid.solid[i] = d >= 0.5 ? 1 : 0;
       }
     }
+    if (snap.salinityB64) {
+      const sBin = atob(snap.salinityB64);
+      const sLen = Math.min(sBin.length, this.fluid.size);
+      for (let i = 0; i < sLen; i++) {
+        const s = clamp(sBin.charCodeAt(i) / 255, 0.05, 0.98);
+        this.fluid.salinity[i] = s;
+      }
+    }
+    this.fluid.updateSalinityStats();
     this.fluid.computeReefCoveragePct();
 
     this.vents = (snap.vents ?? []).map((v) => ({
@@ -1230,7 +1318,7 @@ export class PelagosWorld {
     this.stepVents(dt);
     this.stepJets(dt);
 
-    // 2. Navier-Stokes fluid + chemical advection-diffusion
+    // 2. Navier-Stokes fluid + thermohaline & chemical advection-diffusion
     const dLight = this.getDiurnalLight();
     this.fluid.step(
       dt,
@@ -1241,7 +1329,9 @@ export class PelagosWorld {
       this.config.sunlight * this.config.westSunlightMultiplier * dLight,
       this.config.sunlight * this.config.eastSunlightMultiplier * dLight,
       this.config.nutrientRegen,
-      this.simTime
+      this.simTime,
+      this.config.ambientSalinity,
+      this.config.haloclineStrength
     );
 
     // 2b. Advect physical drifting organic detritus / phytoplankton motes
@@ -1597,6 +1687,17 @@ export class PelagosWorld {
       const swayX = Math.sin(this.simTime * 0.9 + vent.id * 1.7) * 18 * eff;
       this.fluid.addVelocityImpulse(vent.x, vent.y, swayX * dt * 12, -55 * eff * dt * 12, vent.radius * 0.72);
 
+      // Warm vent plumes slightly entrain & dilute hypersaline floor brine, aiding thermohaline overturn
+      const ventSal = this.fluid.sampleSalinity(vent.x, vent.y);
+      if (ventSal > this.config.ambientSalinity + 0.06) {
+        this.fluid.addSalinity(
+          vent.x,
+          vent.y - 8,
+          -(ventSal - this.config.ambientSalinity) * 0.34 * eff * dt,
+          vent.radius * 0.95
+        );
+      }
+
       // Chemosynthetic mineral nutrient plume + occasional visible mineral flake
       this.fluid.addNutrient(vent.x, vent.y - 6, 0.34 * eff * dt, vent.radius * 0.88);
       if (this.tick % 16 === (vent.id % 16) && this.detritus.length < 300) {
@@ -1907,8 +2008,10 @@ export class PelagosWorld {
     c.visionRightFood = rightFood;
     c.visionLeftThreat = leftThreat;
     c.visionRightThreat = rightThreat;
+    const localSal = env.salinity ?? this.config.ambientSalinity;
     c.localTemp = env.temp;
     c.localNutrient = env.nutrients;
+    c.localSalinity = localSal;
     c.localFluidRelX = (env.vx - c.vx) * cosA + (env.vy - c.vy) * sinA;
     c.localFluidRelY = -(env.vx - c.vx) * sinA + (env.vy - c.vy) * cosA;
 
@@ -2305,6 +2408,13 @@ export class PelagosWorld {
     let grazeGain = taken * 124;
     c.foodConsumed += taken;
 
+    // Osmoregulation selection: halophiles thriving in rich deep brine pools assimilate nutrients more efficiently
+    const optSal = computeOsmoticOptimal(g);
+    const salTol = computeOsmoticTolerance(g);
+    if (localSal > 0.68 && optSal > 0.56) {
+      grazeGain *= 1.28;
+    }
+
     // Tactile consumption of drifting organic detritus / plankton motes!
     if (g.trophic < 0.72 && this.detritus.length > 0) {
       const eatR = (13 + g.bodyScale * 8 + g.tentacleCount * 2.2);
@@ -2347,18 +2457,27 @@ export class PelagosWorld {
       (0.55 + g.bodyScale * 0.45) *
       (1 - c.draftingFactor * 0.24);
 
-    // Thermal mismatch penalty
+    // Thermal & osmotic mismatch penalties (osmotic penalty is zero in standard 35 PSU oceans)
     const thermalDelta = Math.abs(env.temp - g.preferredTemp) / Math.max(0.12, g.tempTolerance);
     const thermalPenalty = thermalDelta > 1.05 ? (thermalDelta - 1.05) * 2.2 : 0;
+    const salDiff = Math.abs(localSal - optSal);
+    const osmoticPenalty = salDiff > salTol ? ((salDiff - salTol) / Math.max(0.12, salTol)) * 2.1 : 0;
 
-    c.energy = clamp(c.energy + photoGain + grazeGain + chemoGain - (basalCost + swimCost + thermalPenalty) * dt, 0, c.maxEnergy);
+    c.energy = clamp(
+      c.energy + photoGain + grazeGain + chemoGain - (basalCost + swimCost + thermalPenalty + osmoticPenalty) * dt,
+      0,
+      c.maxEnergy
+    );
 
-    // Slow regeneration when well-fed; health drain when thermally stressed or starving
-    if (c.energy > c.maxEnergy * 0.45 && thermalPenalty < 0.2 && c.health < c.maxHealth) {
+    // Slow regeneration when well-fed; health drain when thermally or osmotically stressed
+    if (c.energy > c.maxEnergy * 0.45 && thermalPenalty < 0.2 && osmoticPenalty < 0.25 && c.health < c.maxHealth) {
       c.health = Math.min(c.maxHealth, c.health + 5.0 * dt);
     }
     if (thermalPenalty > 1.4) {
       c.health -= (thermalPenalty - 1.4) * 3.2 * dt;
+    }
+    if (osmoticPenalty > 1.35) {
+      c.health -= (osmoticPenalty - 1.35) * 1.8 * dt;
     }
 
     // 8. Reproduction (sexual recombination if compatible mate is near, else mitosis/budding)
@@ -2562,6 +2681,7 @@ export class PelagosWorld {
       visionRightThreat: 0,
       localTemp: this.config.ambientTemp,
       localNutrient: 0.4,
+      localSalinity: this.config.ambientSalinity,
       localFluidRelX: 0,
       localFluidRelY: 0,
       offspringCount: 0,
@@ -2772,6 +2892,8 @@ export class PelagosWorld {
       meanTempPref: n > 0 ? sumTemp / n : 0,
       meanNutrients: this.fluid.meanNutrients,
       reefCoveragePct: this.fluid.computeReefCoveragePct(),
+      meanSalinity: this.fluid.meanSalinity,
+      haloclineContrast: this.fluid.haloclineContrast,
     });
 
     if (this.telemetry.length > 240) {

@@ -134,9 +134,9 @@ describe('Scientific Monograph Exporters (SVG Cladogram & CSV Telemetry)', () =>
     expect(cyclicSvg).not.toContain('NaN');
   });
 
-  it('builds a clean 15-column CSV with reef_coverage_pct and deterministic precision', () => {
+  it('builds a clean 17-column CSV with reef_coverage_pct and salinity chemistry at deterministic precision', () => {
     const expectedHeader =
-      'tick,sim_time_sec,total_pop,phototrophs,omnivores,predators,living_species,shannon_h,mean_size,mean_armor,mean_temp_pref,mean_brain_units,mean_nutrients,mean_speed,reef_coverage_pct';
+      'tick,sim_time_sec,total_pop,phototrophs,omnivores,predators,living_species,shannon_h,mean_size,mean_armor,mean_temp_pref,mean_brain_units,mean_nutrients,mean_speed,reef_coverage_pct,mean_salinity_psu,halocline_delta_psu';
 
     const emptyCsv = buildTelemetryCsv(makeBaseObs({ telemetry: [] }));
     expect(emptyCsv).toBe(expectedHeader);
@@ -158,6 +158,8 @@ describe('Scientific Monograph Exporters (SVG Cladogram & CSV Telemetry)', () =>
           meanTempPref: 0.28123,
           meanNutrients: 0.65432,
           reefCoveragePct: 6.428,
+          meanSalinity: 0.5,
+          haloclineContrast: 0.0,
         },
         {
           tick: 90,
@@ -174,6 +176,8 @@ describe('Scientific Monograph Exporters (SVG Cladogram & CSV Telemetry)', () =>
           meanTempPref: 0.31,
           meanNutrients: 0.52,
           reefCoveragePct: 7.1,
+          meanSalinity: 0.55,
+          haloclineContrast: 0.42,
         },
       ],
     });
@@ -183,20 +187,20 @@ describe('Scientific Monograph Exporters (SVG Cladogram & CSV Telemetry)', () =>
     expect(lines.length).toBe(3);
     expect(lines[0]).toBe(expectedHeader);
     expect(lines[1]).toBe(
-      '0,0.00,42,24,12,6,3,1.0457,1.1235,0.3457,0.2812,7.500,0.6543,38.46,6.43'
+      '0,0.00,42,24,12,6,3,1.0457,1.1235,0.3457,0.2812,7.500,0.6543,38.46,6.43,35.00,0.00'
     );
     expect(lines[2]).toBe(
-      '90,3.00,51,30,14,7,4,1.2500,1.0500,0.4000,0.3100,8.125,0.5200,41.20,7.10'
+      '90,3.00,51,30,14,7,4,1.2500,1.0500,0.4000,0.3100,8.125,0.5200,41.20,7.10,38.00,25.20'
     );
 
     // Live simulation ObservatoryPacket integrates cleanly with both exporters
     const world = new PelagosWorld();
-    world.loadScenario(getScenarioById('living-atoll'));
+    world.loadScenario(getScenarioById('brine-abyss'));
     world.stepMany(90);
     const liveObs = packObservatoryPacket(world);
-    const liveSvg = buildCladogramMonographSvg(liveObs, 'Living Atoll');
+    const liveSvg = buildCladogramMonographSvg(liveObs, 'Brine Abyss');
     const liveCsv = buildTelemetryCsv(liveObs);
-    expect(liveSvg).toContain('Living Atoll');
+    expect(liveSvg).toContain('Brine Abyss');
     expect(liveCsv.split('\n').length).toBeGreaterThanOrEqual(4);
     expect(liveCsv.split('\n')[0]).toBe(expectedHeader);
   });

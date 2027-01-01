@@ -8,7 +8,7 @@ export const BRAIN_OUTPUTS = 5;
 export const MIN_HIDDEN = 6;
 export const MAX_HIDDEN = 10;
 
-export type OpticalMode = 'darkfield' | 'fluorescence' | 'hydrodynamics' | 'thermal';
+export type OpticalMode = 'darkfield' | 'fluorescence' | 'hydrodynamics' | 'thermal' | 'halocline';
 
 export type ToolId = 'observe' | 'stir' | 'feed' | 'rock' | 'vent' | 'jet' | 'mutagen' | 'spawn';
 
@@ -153,6 +153,7 @@ export interface Creature {
   visionRightThreat: number;
   localTemp: number;
   localNutrient: number;
+  localSalinity: number;
   localFluidRelX: number;
   localFluidRelY: number;
 
@@ -266,6 +267,8 @@ export interface TelemetryPoint {
   meanTempPref: number;
   meanNutrients: number;
   reefCoveragePct: number;
+  meanSalinity: number;
+  haloclineContrast: number;
 }
 
 export interface WorldRecordEntry {
@@ -285,6 +288,8 @@ export interface WorldConfig {
   mutationRate: number;
   ventIntensity: number;
   ambientTemp: number;
+  ambientSalinity: number;
+  haloclineStrength: number;
   nutrientRegen: number;
   carryingCapacity: number;
   westSunlightMultiplier: number;
@@ -414,6 +419,8 @@ export interface PuzzleStatePacket {
   objectives: PuzzleObjectiveView[];
   zones: PuzzleZone[];
   recommendedMode: OpticalMode;
+  isDaily?: boolean;
+  dateKey?: string;
 }
 
 export interface SavedSpecimen {
@@ -452,6 +459,8 @@ export interface ScenarioWorldBuilder {
     spread: number
   ): void;
   spawnArmoredGrazers?(x: number, y: number, count: number, spread: number): void;
+  spawnHalophiles?(x: number, y: number, count: number, spread: number): void;
+  setSalinityStratification(surfaceSal: number, deepSal: number, haloclineYNorm?: number): void;
 }
 
 export interface WorldSnapshotV1 {
@@ -465,6 +474,7 @@ export interface WorldSnapshotV1 {
   vents: HydrothermalVent[];
   jets: CurrentJet[];
   solidDensityB64: string;
+  salinityB64?: string;
   creatures: Array<{
     x: number;
     y: number;

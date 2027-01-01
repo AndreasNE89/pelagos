@@ -708,13 +708,17 @@ export class ObservatoryDrawer {
 
         <div class="geomorph-block">
           <div class="section-head">
-            <span>Biogeomorphology</span>
+            <span>Biogeomorphology &amp; chemistry</span>
             <button class="mini-btn" data-act="export-telemetry-csv" title="Download telemetry time-series CSV">Export CSV</button>
           </div>
           <div class="perf-strip">
             <div><span class="muted">Reef cover</span> <strong class="num" data-tel="reef-cover">0.0%</strong></div>
             <div><span class="muted">Accreted</span> <strong class="num" data-tel="reef-accreted">+0</strong></div>
             <div><span class="muted">Eroded</span> <strong class="num" data-tel="reef-eroded">-0</strong></div>
+          </div>
+          <div class="perf-strip">
+            <div><span class="muted">Salinity</span> <strong class="num" data-tel="sal-mean">35 PSU</strong></div>
+            <div><span class="muted">Halocline Δ</span> <strong class="num" data-tel="sal-delta">0 PSU</strong></div>
           </div>
         </div>
 
@@ -830,6 +834,10 @@ export class ObservatoryDrawer {
     setTxt('reef-cover', `${reef.coveragePct.toFixed(1)}%`);
     setTxt('reef-accreted', `+${reef.accretedTotal}`);
     setTxt('reef-eroded', `-${reef.erodedTotal}`);
+    const ocean = obs.oceanStats ?? { meanSalinityPsu: 35, haloclineDeltaPsu: 0 };
+    const salDelta = Math.round(ocean.haloclineDeltaPsu);
+    setTxt('sal-mean', `${Math.round(ocean.meanSalinityPsu)} PSU`);
+    setTxt('sal-delta', salDelta > 0 ? `+${salDelta} PSU` : `${salDelta} PSU`);
 
     this.updatePerfStripOnly(perf);
     this.updateTimeMachineUI(obs);
@@ -1212,6 +1220,7 @@ export class ObservatoryDrawer {
         ${this.sliderHtml('sunlight', 'Solar illumination', cfg.sunlight, 0, 1.5, 0.05, `${Math.round(cfg.sunlight * 100)}%`, locked)}
         ${this.sliderHtml('mutationRate', 'Mutation rate', cfg.mutationRate, 0.02, 0.65, 0.01, `${Math.round(cfg.mutationRate * 100)}%`, locked)}
         ${this.sliderHtml('ventIntensity', 'Hydrothermal vent flow', cfg.ventIntensity, 0, 2.0, 0.05, `${Math.round(cfg.ventIntensity * 100)}%`, locked)}
+        ${this.sliderHtml('haloclineStrength', 'Halocline stratification', cfg.haloclineStrength ?? 0, 0, 1.2, 0.05, `${Math.round((cfg.haloclineStrength ?? 0) * 100)}%`, locked)}
         ${this.sliderHtml('vorticity', 'Fluid vorticity', cfg.vorticity, 0, 3.2, 0.05, cfg.vorticity.toFixed(2), locked)}
         ${this.sliderHtml('viscosity', 'Water viscosity', cfg.viscosity, 0.0006, 0.012, 0.0001, cfg.viscosity.toFixed(4), locked)}
         ${this.sliderHtml('carryingCapacity', 'Carrying capacity', cfg.carryingCapacity, 80, 260, 5, `${cfg.carryingCapacity}`, locked)}
@@ -1270,7 +1279,12 @@ export class ObservatoryDrawer {
         const val = Number(slider.value);
         const labelVal = slider.parentElement?.querySelector('.slider-val');
         if (labelVal) {
-          if (key === 'sunlight' || key === 'mutationRate' || key === 'ventIntensity') {
+          if (
+            key === 'sunlight' ||
+            key === 'mutationRate' ||
+            key === 'ventIntensity' ||
+            key === 'haloclineStrength'
+          ) {
             labelVal.textContent = `${Math.round(val * 100)}%`;
           } else if (key === 'carryingCapacity') {
             labelVal.textContent = `${Math.round(val)}`;

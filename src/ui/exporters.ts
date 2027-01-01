@@ -241,11 +241,11 @@ export function buildCladogramMonographSvg(obs: ObservatoryPacket, title: string
 }
 
 const TELEMETRY_CSV_HEADER =
-  'tick,sim_time_sec,total_pop,phototrophs,omnivores,predators,living_species,shannon_h,mean_size,mean_armor,mean_temp_pref,mean_brain_units,mean_nutrients,mean_speed,reef_coverage_pct';
+  'tick,sim_time_sec,total_pop,phototrophs,omnivores,predators,living_species,shannon_h,mean_size,mean_armor,mean_temp_pref,mean_brain_units,mean_nutrients,mean_speed,reef_coverage_pct,mean_salinity_psu,halocline_delta_psu';
 
 /**
  * Builds a clean, deterministic CSV table from the observatory's live telemetry series,
- * including trophic counts, evolutionary trait drift, biodiversity, and biogeomorphology reef coverage.
+ * including trophic counts, evolutionary trait drift, biodiversity, reef coverage, and salinity chemistry.
  */
 export function buildTelemetryCsv(obs: ObservatoryPacket): string {
   const pts = obs.telemetry ?? [];
@@ -253,6 +253,11 @@ export function buildTelemetryCsv(obs: ObservatoryPacket): string {
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i];
     const tick = Math.round(finiteOr(p.tick, 0));
+    const meanSalPsu =
+      typeof p.meanSalinity === 'number' && Number.isFinite(p.meanSalinity)
+        ? 5 + p.meanSalinity * 60
+        : 0;
+    const haloclineDeltaPsu = finiteOr(p.haloclineContrast, 0) * 60;
     lines.push(
       [
         tick,
@@ -270,6 +275,8 @@ export function buildTelemetryCsv(obs: ObservatoryPacket): string {
         finiteOr(p.meanNutrients, 0).toFixed(4),
         finiteOr(p.meanSpeed, 0).toFixed(2),
         finiteOr(p.reefCoveragePct, 0).toFixed(2),
+        meanSalPsu.toFixed(2),
+        haloclineDeltaPsu.toFixed(2),
       ].join(',')
     );
   }

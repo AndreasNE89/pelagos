@@ -72,7 +72,7 @@ export function createFrameBuffers(cols = FLUID_COLS, rows = FLUID_ROWS): FrameB
   return {
     bufA: new Uint8Array(fluidCells * 4),
     bufB: new Uint8Array(fluidCells * 4),
-    bufBio: new Uint8Array(fluidCells),
+    bufBio: new Uint8Array(fluidCells * 2),
     creatures: new Float32Array(MAX_RENDER_CREATURES * CREATURE_STRIDE),
     segments: new Float32Array(MAX_RENDER_CREATURES * MAX_RENDER_SEGMENTS * SEGMENT_STRIDE),
     trails: new Float32Array(MAX_RENDER_CREATURES * TRAIL_STRIDE),
@@ -111,6 +111,10 @@ export interface ObservatoryPacket {
     coveragePct: number;
     accretedTotal: number;
     erodedTotal: number;
+  };
+  oceanStats: {
+    meanSalinityPsu: number;
+    haloclineDeltaPsu: number;
   };
 }
 
@@ -151,7 +155,8 @@ export interface RenderFramePacket {
 }
 
 /**
- * Pack 2D Navier-Stokes fluid scalar & vector fields into compact GPU-ready RGBA8 + R8 textures.
+ * Pack 2D Navier-Stokes fluid scalar & vector fields into compact GPU-ready RGBA8 + RG8 textures.
+ * `bufBio` packs biofilm in channel R (even indices) and salinity in channel G (odd indices).
  * Used identically on both the Web Worker thread and main-thread fallback.
  */
 export function packFluidBuffers(
@@ -170,6 +175,7 @@ export function packFluidBuffers(
   const curl = fluid.curl;
   const solidDensity = fluid.solidDensity;
   const biofilm = fluid.biofilm;
+  const salinity = fluid.salinity;
 
   for (let k = 0; k < size; k++) {
     const o = k << 2;
@@ -192,7 +198,10 @@ export function packFluidBuffers(
     bufB[o + 3] = vs <= 0 ? 0 : vs >= 1 ? 255 : (vs * 255 + 0.5) | 0;
 
     const bio = biofilm[k];
-    bufBio[k] = bio <= 0 ? 0 : bio >= 1 ? 255 : (bio * 255 + 0.5) | 0;
+    const sal = salinity[k];
+    const bo = k << 1;
+    bufBio[bo] = bio <= 0 ? 0 : bio >= 1 ? 255 : (bio * 255 + 0.5) | 0;
+    bufBio[bo + 1] = sal <= 0 ? 0 : sal >= 1 ? 255 : (sal * 255 + 0.5) | 0;
   }
 }
 
@@ -267,6 +276,10 @@ export function packObservatoryPacket(world: PelagosWorld): ObservatoryPacket {
       coveragePct: world.fluid.computeReefCoveragePct(),
       accretedTotal: world.totalReefAccreted,
       erodedTotal: world.totalReefEroded,
+    },
+    oceanStats: {
+      meanSalinityPsu: Math.round(5 + world.fluid.meanSalinity * 60),
+      haloclineDeltaPsu: Math.round(world.fluid.haloclineContrast * 60),
     },
   };
 }

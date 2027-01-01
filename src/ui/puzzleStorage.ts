@@ -9,6 +9,7 @@ export type TrialProgressMap = Record<string, TrialRecord>;
 
 const STORAGE_KEY = 'pelagos.trials.v1';
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 export function loadTrialProgress(): TrialProgressMap {
   if (typeof localStorage === 'undefined') return {};
@@ -103,4 +104,71 @@ export function getTotalStars(map: TrialProgressMap, validIds: readonly string[]
     }
   }
   return sum;
+}
+
+export function getDailyDateKey(now = new Date()): string {
+  const d = Number.isFinite(now.getTime()) ? now : new Date();
+  const yyyy = String(d.getFullYear()).padStart(4, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function parseStrictDateKey(dateKey: string): { year: number; month: number; day: number } | null {
+  const m = DATE_KEY_RE.exec(dateKey);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() + 1 !== month ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+function shiftDateKey(dateKey: string, deltaDays: number): string | null {
+  const parts = parseStrictDateKey(dateKey);
+  if (!parts) return null;
+  const dt = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + deltaDays));
+  const yyyy = String(dt.getUTCFullYear()).padStart(4, '0');
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function isDailySolved(map: TrialProgressMap, dateKey: string): boolean {
+  const id = `daily-${dateKey}`;
+  if (!Object.prototype.hasOwnProperty.call(map, id)) return false;
+  const rec = map[id];
+  return Boolean(
+    rec && typeof rec.stars === 'number' && Number.isFinite(rec.stars) && rec.stars >= 1
+  );
+}
+
+/**
+ * Counts consecutive solved `daily-YYYY-MM-DD` days ending on `todayKey`
+ * (or continuing through yesterday if today has not yet been solved).
+ */
+export function getDailyStreak(map: TrialProgressMap, todayKey = getDailyDateKey()): number {
+  if (!map || typeof map !== 'object') return 0;
+  if (!parseStrictDateKey(todayKey)) return 0;
+
+  let cursor: string | null = todayKey;
+  if (!isDailySolved(map, todayKey)) {
+    cursor = shiftDateKey(todayKey, -1);
+    if (!cursor || !isDailySolved(map, cursor)) return 0;
+  }
+
+  let streak = 0;
+  while (cursor && streak < 4000 && isDailySolved(map, cursor)) {
+    streak++;
+    cursor = shiftDateKey(cursor, -1);
+  }
+  return streak;
 }
