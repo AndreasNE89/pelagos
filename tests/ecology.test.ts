@@ -172,4 +172,23 @@ describe('EcologyDetector & Fossil Record Taxonomy', () => {
     expect(erode!.kind).toBe('geomorph');
     expect(erode!.title).toContain('Reef bio-erosion');
   });
+
+  it('detects Deep Scattering Layer dusk ascent and dawn descent with cooldowns', () => {
+    const tax = new TaxonomyRegistry();
+    const detector = new EcologyDetector();
+    const pts = [makePoint({ tick: 180 }), makePoint({ tick: 240 })];
+
+    const ascent = detector.evaluate(240, 3, pts, tax, [], 0, 0, 0.31, 18);
+    expect(ascent).not.toBeNull();
+    expect(ascent!.kind).toBe('dsl');
+    expect(ascent!.title).toContain('Dusk scattering ascent');
+
+    // Suppressed during 720-tick cooldown
+    expect(detector.evaluate(500, 3, pts, tax, [], 0, 0, 0.72, 18)).toBeNull();
+
+    const descent = detector.evaluate(1000, 4, pts, tax, [], 0, 0, 0.69, 18);
+    expect(descent).not.toBeNull();
+    expect(descent!.kind).toBe('dsl');
+    expect(descent!.title).toContain('Dawn scattering descent');
+  });
 });

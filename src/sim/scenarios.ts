@@ -502,6 +502,59 @@ export const SCENARIOS: readonly ScenarioDefinition[] = [
       w.spawnArchetype('predator', 800, 260, 6, 220);
     },
   },
+  {
+    id: 'twilight-trench',
+    name: 'Twilight Trench',
+    summary:
+      'Accelerated day-night pelagic water column where a bioluminescent Deep Scattering Layer descends into dark mesopelagic refuge by day and rises in synchronized acoustic choruses at dusk.',
+    seed: 20270102,
+    config: {
+      sunlight: 1.08,
+      diurnalCycle: true,
+      diurnalPeriod: 1200, // brisk ~40s full cycle so DVM migration waves read unmistakably
+      viscosity: 0.0023,
+      vorticity: 1.48,
+      mutationRate: 0.25,
+      ventIntensity: 1.15,
+      ambientTemp: 0.22,
+      ambientSalinity: 0.5,
+      haloclineStrength: 0.28,
+      nutrientRegen: 1.12,
+      carryingCapacity: 185,
+      westSunlightMultiplier: 1.05,
+      eastSunlightMultiplier: 1.05,
+      currentProfile: 'gentle-gyre',
+      dynamicReefs: true,
+      reefGrowthRate: 0.85,
+    },
+    setup: (w) => {
+      // Paired twilight basalt shelves flanking the central vertical migration corridor
+      w.drawRockLine(180, 445, 420, 465, 24);
+      w.drawRockDisk(436, 468, 22);
+      w.drawRockLine(1420, 445, 1180, 465, 24);
+      w.drawRockDisk(1164, 468, 22);
+
+      // Gentle abyssal stratification & dual trench chimneys
+      w.setSalinityStratification(0.42, 0.72, 0.65);
+      w.addVent(420, WORLD_HEIGHT - 102, 1.15, 52);
+      w.addVent(1180, WORLD_HEIGHT - 102, 1.15, 52);
+
+      // Rich surface photic blooms paired with deep trench marine snow
+      w.seedNutrientBloom(460, 200, 1.45, 195);
+      w.seedNutrientBloom(800, 185, 1.55, 210);
+      w.seedNutrientBloom(1140, 200, 1.45, 195);
+      w.seedNutrientBloom(800, 680, 1.25, 190);
+
+      // Dense bioluminescent scattering layer + sunlit grazers + ambush predators + vent specialists
+      w.spawnArchetype('pteropod', 640, 560, 20, 230);
+      w.spawnArchetype('pteropod', 960, 560, 16, 220);
+      w.spawnArchetype('medusa', 800, 590, 18, 240);
+      w.spawnArchetype('grazer', 800, 220, 14, 210);
+      w.spawnArchetype('thermophile', 420, WORLD_HEIGHT - 180, 7, 85);
+      w.spawnArchetype('thermophile', 1180, WORLD_HEIGHT - 180, 7, 85);
+      w.spawnArchetype('predator', 800, 290, 7, 250);
+    },
+  },
 ];
 
 export function getScenarioById(id: string): ScenarioDefinition {

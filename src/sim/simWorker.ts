@@ -2,6 +2,7 @@ import { PelagosWorld } from './world';
 import { getScenarioById } from './scenarios';
 import { executeWorldCommand } from './commandRunner';
 import {
+  ExportWavPayload,
   FrameBuffers,
   WorkerInMessage,
   WorkerOutMessage,
@@ -40,6 +41,13 @@ const execHooks = {
       type: 'exportSnapshot',
       requestId,
       snapshot,
+    });
+  },
+  onExportWav: (requestId: number, payload: ExportWavPayload) => {
+    workerSelf.postMessage({
+      type: 'exportWav',
+      requestId,
+      payload,
     });
   },
 };

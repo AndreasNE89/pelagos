@@ -3,8 +3,8 @@ import { AcousticKind, Creature, Genome, WORLD_HEIGHT, WORLD_WIDTH } from './typ
 import { clamp, wrapAngle } from './prng';
 
 export const MAX_ACOUSTIC_WAVES = 48;
-/** Float32 elements packed per wave: x, y, radius, angle, arcHalf, kindCode, hue, alpha */
-export const ACOUSTIC_STRIDE = 8;
+/** Float32 elements packed per wave: x, y, radius, angle, arcHalf, kindCode, hue, alpha, freqHz */
+export const ACOUSTIC_STRIDE = 9;
 
 export interface AcousticWave {
   active: boolean;

@@ -2,7 +2,7 @@ import { PelagosWorld } from './world';
 import { getScenarioById } from './scenarios';
 import { getPuzzleById } from './puzzles';
 import { createArchetypeGenome } from './genome';
-import { SimCommand } from './framePacker';
+import { ExportWavPayload, SimCommand } from './framePacker';
 import { WORLD_HEIGHT, WORLD_WIDTH, WorldSnapshotV1 } from './types';
 import { clamp } from './prng';
 
@@ -10,6 +10,7 @@ export interface CommandExecHooks {
   onResetJump(): void;
   onStartJump(ticks: number): void;
   onExportSnapshot(requestId: number, snapshot: WorldSnapshotV1): void;
+  onExportWav(requestId: number, payload: ExportWavPayload): void;
 }
 
 export interface CommandExecResult {
@@ -278,6 +279,10 @@ export function executeWorldCommand(
     }
     case 'requestExportSnapshot': {
       hooks.onExportSnapshot(cmd.requestId, world.exportSnapshot());
+      return {};
+    }
+    case 'requestExportWav': {
+      hooks.onExportWav(cmd.requestId, world.exportAudioClipPayload(cmd.durationSec));
       return {};
     }
   }

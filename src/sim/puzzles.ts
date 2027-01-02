@@ -1305,6 +1305,145 @@ export const PUZZLES: readonly PuzzleDefinition[] = [
       };
     },
   },
+  {
+    id: 'scattering-layer',
+    title: 'Scattering Layer',
+    subtitle: 'Guide a migrating bioluminescent layer through a twilight ridge while mapping its echoes.',
+    hint: 'Place eastward upwelling Jets above the central basalt ridge, Feed the Eastern Photic Sanctuary (1260, 215), and press E to ping echoes off the acoustic shelves.',
+    seed: 20270912,
+    recommendedMode: 'darkfield',
+    allowedTools: ['observe', 'jet', 'feed'],
+    toolLimits: { jet: 4, feed: 3 },
+    allowSonar: true,
+    allowFastJump: false,
+    timeLimitTicks: 2400,
+    parTicks: 660,
+    parActions: 4,
+    config: {
+      sunlight: 1.05,
+      diurnalCycle: true,
+      diurnalPeriod: 900,
+      viscosity: 0.0022,
+      vorticity: 1.4,
+      mutationRate: 0.08,
+      ventIntensity: 0.9,
+      ambientTemp: 0.24,
+      nutrientRegen: 0.55,
+      carryingCapacity: 150,
+      westSunlightMultiplier: 1.0,
+      eastSunlightMultiplier: 1.1,
+      currentProfile: 'none',
+      dynamicReefs: false,
+    },
+    zones: [
+      {
+        id: 'photic-sanctuary',
+        label: 'Photic Sanctuary',
+        x: 1260,
+        y: 215,
+        radius: 145,
+        kind: 'sanctuary',
+        readout: '0/7 migrators',
+        progress: 0,
+      },
+      {
+        id: 'echo-shelf',
+        label: 'Acoustic Ridge',
+        x: 760,
+        y: 445,
+        radius: 115,
+        kind: 'acoustic',
+        readout: '0/6 echoes',
+        progress: 0,
+      },
+    ],
+    setup: (w) => {
+      w.setUniformNutrients(0.14);
+      // Slanted acoustic basalt ridge deflecting passive vertical ascent westward
+      w.drawRockLine(430, 445, 700, 435, 24);
+      w.drawRockLine(860, 455, 1180, 385, 24);
+      w.drawRockDisk(1196, 380, 22);
+      w.addVent(520, WORLD_HEIGHT - 110, 0.95, 50);
+
+      // Deep scattering layer community starting in the western/central twilight floor
+      w.seedNutrientBloom(520, 680, 1.35, 190);
+      w.spawnArchetype('pteropod', 520, 640, 14, 155);
+      w.spawnArchetype('medusa', 680, 665, 12, 160);
+      w.spawnArchetype('grazer', 440, 595, 8, 130);
+    },
+    evaluate: (world, rt, puzzle, advanceTimers) => {
+      const zSanct = puzzle.zones[0];
+      const zEcho = puzzle.zones[1];
+
+      const migratorCount = countCreaturesInZone(
+        world.creatures,
+        zSanct.x,
+        zSanct.y,
+        zSanct.radius,
+        (c) => c.genome.photophore >= 0.42 && c.genome.trophic < 0.65
+      );
+      const migratorGoal = 7;
+      const holdGoal = 45;
+      const arrivedNow = migratorCount >= migratorGoal;
+      const held = advanceSustain(rt, 'dsl-arrive', arrivedNow, holdGoal, advanceTimers);
+      const arriveOk = held >= holdGoal;
+      const arriveBase = clamp(migratorCount / migratorGoal, 0, 1);
+      const arriveProg = arrivedNow ? 0.65 + (held / holdGoal) * 0.35 : arriveBase * 0.65;
+
+      const echoes = world.totalReefEchoes;
+      const echoGoal = 6;
+      const echoOk = echoes >= echoGoal;
+      const echoProg = clamp(echoes / echoGoal, 0, 1);
+
+      const alive = world.creatures.length;
+      const aliveGoal = 12;
+      const aliveOk = alive >= aliveGoal;
+
+      return {
+        objectives: [
+          {
+            id: 'dsl-echoes',
+            label: `Register ≥ ${echoGoal} acoustic ridge echoes (press E)`,
+            progress: echoProg,
+            progressLabel: `${echoes} / ${echoGoal}`,
+            satisfied: echoOk,
+          },
+          {
+            id: 'dsl-sanctuary',
+            label: `Guide ≥ ${migratorGoal} migrators to Photic Sanctuary (hold 1.5s)`,
+            progress: arriveOk ? 1 : arriveProg,
+            progressLabel: arriveOk
+              ? `${migratorCount} locked`
+              : arrivedNow
+                ? `${migratorCount} · ${(held / 30).toFixed(1)}s`
+                : `${migratorCount} / ${migratorGoal}`,
+            satisfied: arriveOk,
+          },
+          {
+            id: 'dsl-survive',
+            label: `Keep ≥ ${aliveGoal} organisms alive`,
+            progress: clamp(alive / aliveGoal, 0, 1),
+            progressLabel: `${alive} alive`,
+            satisfied: aliveOk,
+          },
+        ],
+        zones: [
+          {
+            ...zSanct,
+            readout: `${migratorCount}/${migratorGoal} migrators`,
+            progress: arriveOk ? 1 : arriveProg,
+          },
+          {
+            ...zEcho,
+            readout: `${echoes}/${echoGoal} echoes`,
+            progress: echoProg,
+          },
+        ],
+        allComplete: echoOk && arriveOk && aliveOk,
+        earlyFailReason: alive < aliveGoal ? 'The twilight scattering layer collapsed.' : undefined,
+      };
+    },
+  },
 ];
 
 // ---- Deterministic Daily Procedural Field Trials ----

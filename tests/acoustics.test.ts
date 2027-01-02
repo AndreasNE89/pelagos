@@ -182,5 +182,8 @@ describe('Bioacoustics & Echolocation System', () => {
     for (let i = 0; i < frame.acousticCount * ACOUSTIC_STRIDE; i++) {
       expect(Number.isFinite(frame.buffers.acoustics[i])).toBe(true);
     }
+    if (frame.acousticCount > 0) {
+      expect(frame.buffers.acoustics[8]).toBeGreaterThan(80);
+    }
   });
 });

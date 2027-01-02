@@ -9,6 +9,8 @@ import { ObservatoryPacket } from '../sim/framePacker';
 import { SCENARIOS } from '../sim/scenarios';
 import { crossoverGenome, decodeDNA, getBodyPlanKind, mutateGenome } from '../sim/genome';
 import { renderSpecimenPortrait } from '../render/portrait';
+import { HydrophoneSpectrogram } from './spectrogram';
+import { RenderFramePacket } from '../sim/framePacker';
 import { PRNG, clamp } from '../sim/prng';
 
 export type ObservatoryTab = 'cladogram' | 'telemetry' | 'jar' | 'lab';
@@ -36,6 +38,7 @@ export interface ObservatoryCallbacks {
   onConfigPatch: (patch: Partial<WorldConfig>) => void;
   onRestoreEpoch: (epochIndex: number) => void;
   onSonarPing: () => void;
+  onExportWav: () => void;
 }
 
 /**
@@ -68,6 +71,8 @@ export class ObservatoryDrawer {
   private labBuilt = false;
   private lastLabScenarioId = '';
   private telemetryBuilt = false;
+  private spectrogram: HydrophoneSpectrogram | null = null;
+  private spectrogramModeEl: HTMLElement | null = null;
   private pointerDownInBody = false;
   private scrubbedEpochIndex: number | null = null;
   private lastObsRef: ObservatoryPacket | null = null;
@@ -158,6 +163,21 @@ export class ObservatoryDrawer {
     this.labBuilt = false;
     this.telemetryBuilt = false;
     this.scrubbedEpochIndex = null;
+  }
+
+  updateSpectrogram(
+    frame: RenderFramePacket,
+    sampleFft: ((out: Uint8Array<ArrayBuffer>) => boolean) | null,
+    sampleRate: number
+  ): void {
+    if (!this.isOpen || this.activeTab !== 'telemetry' || !this.spectrogram) return;
+    const mode = this.spectrogram.pushFrame(frame, sampleFft, sampleRate);
+    if (this.spectrogramModeEl) {
+      const next = mode === 'fft' ? 'Live FFT' : frame.dslChorusActive ? 'Dusk chorus' : 'Acoustic model';
+      if (this.spectrogramModeEl.textContent !== next) {
+        this.spectrogramModeEl.textContent = next;
+      }
+    }
   }
 
   markJarDirty(): void {
@@ -697,12 +717,22 @@ export class ObservatoryDrawer {
         <div class="acoustic-block">
           <div class="section-head">
             <span>Bioacoustics</span>
-            <button class="mini-btn" data-act="sonar-ping" title="Emit active sonar ping (E)">Ping sonar</button>
+            <div class="inline-actions">
+              <button class="mini-btn" data-act="export-wav" title="Synthesize and download lossless 8s stereo WAV hydrophone recording">Export WAV</button>
+              <button class="mini-btn" data-act="sonar-ping" title="Emit active sonar ping (E)">Ping sonar</button>
+            </div>
           </div>
           <div class="perf-strip">
             <div><span class="muted">Calls/m</span> <strong class="num" data-tel="ac-calls">0</strong></div>
             <div><span class="muted">Echoes/m</span> <strong class="num" data-tel="ac-echoes">0</strong></div>
             <div><span class="muted">Waves</span> <strong class="num" data-tel="ac-waves">0</strong></div>
+          </div>
+          <div class="spectrogram-wrap">
+            <canvas class="spectrogram-canvas" width="356" height="58" data-ref="spectrogram"></canvas>
+            <div class="spectrogram-meta">
+              <span data-tel="spec-src">Acoustic model</span>
+              <span>90 Hz – 2.2 kHz</span>
+            </div>
           </div>
         </div>
 
@@ -719,6 +749,10 @@ export class ObservatoryDrawer {
           <div class="perf-strip">
             <div><span class="muted">Salinity</span> <strong class="num" data-tel="sal-mean">35 PSU</strong></div>
             <div><span class="muted">Halocline Δ</span> <strong class="num" data-tel="sal-delta">0 PSU</strong></div>
+          </div>
+          <div class="perf-strip">
+            <div><span class="muted">DSL depth</span> <strong class="num" data-tel="dsl-depth">50%</strong></div>
+            <div><span class="muted">Migrators</span> <strong class="num" data-tel="dsl-count">0</strong></div>
           </div>
         </div>
 
@@ -794,6 +828,14 @@ export class ObservatoryDrawer {
         this.callbacks.onSonarPing();
       });
 
+      this.bodyEl.querySelector('[data-act="export-wav"]')?.addEventListener('click', () => {
+        this.callbacks.onExportWav();
+      });
+
+      const specCanvas = this.bodyEl.querySelector<HTMLCanvasElement>('[data-ref="spectrogram"]');
+      this.spectrogram = specCanvas ? new HydrophoneSpectrogram(specCanvas) : null;
+      this.spectrogramModeEl = this.bodyEl.querySelector<HTMLElement>('[data-tel="spec-src"]');
+
       this.bodyEl.querySelector('[data-act="export-telemetry-csv"]')?.addEventListener('click', () => {
         this.callbacks.onExportTelemetryCsv();
       });
@@ -838,6 +880,9 @@ export class ObservatoryDrawer {
     const salDelta = Math.round(ocean.haloclineDeltaPsu);
     setTxt('sal-mean', `${Math.round(ocean.meanSalinityPsu)} PSU`);
     setTxt('sal-delta', salDelta > 0 ? `+${salDelta} PSU` : `${salDelta} PSU`);
+    const dsl = obs.dslStats ?? { meanDepthPct: 50, migratorCount: 0, chorusActive: false };
+    setTxt('dsl-depth', `${dsl.meanDepthPct}%`);
+    setTxt('dsl-count', dsl.chorusActive ? `${dsl.migratorCount} chorus` : `${dsl.migratorCount}`);
 
     this.updatePerfStripOnly(perf);
     this.updateTimeMachineUI(obs);

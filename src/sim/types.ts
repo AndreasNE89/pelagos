@@ -240,7 +240,8 @@ export type EcologyEventKind =
   | 'dominance'
   | 'swarm'
   | 'symbiosis'
-  | 'geomorph';
+  | 'geomorph'
+  | 'dsl';
 
 export interface EcologicalBulletin {
   kind: EcologyEventKind;
@@ -269,6 +270,7 @@ export interface TelemetryPoint {
   reefCoveragePct: number;
   meanSalinity: number;
   haloclineContrast: number;
+  dslDepth?: number;
 }
 
 export interface WorldRecordEntry {

@@ -6,6 +6,7 @@ import {
   MAX_ACOUSTIC_WAVES,
   acousticKindToCode,
 } from './acoustics';
+import { AcousticClipEvent } from '../audio/wavRecorder';
 import {
   ArchetypeId,
   ChallengeStatus,
@@ -116,6 +117,11 @@ export interface ObservatoryPacket {
     meanSalinityPsu: number;
     haloclineDeltaPsu: number;
   };
+  dslStats: {
+    meanDepthPct: number;
+    migratorCount: number;
+    chorusActive: boolean;
+  };
 }
 
 export interface RenderFramePacket {
@@ -135,6 +141,11 @@ export interface RenderFramePacket {
   diurnalPhaseLabel: 'Day' | 'Dusk' | 'Night' | 'Dawn';
   sunlight: number;
   diurnalCycle: boolean;
+  dslMeanDepthPct: number;
+  dslBandMinY: number;
+  dslBandMaxY: number;
+  dslMigratorCount: number;
+  dslChorusActive: boolean;
   sunWest: number;
   sunEast: number;
   ventIntensity: number;
@@ -259,6 +270,7 @@ export function isPackedFluidSolid(
 
 /** Pack an Observatory metadata snapshot (clades, telemetry, food web, epochs, challenges). */
 export function packObservatoryPacket(world: PelagosWorld): ObservatoryPacket {
+  const dsl = world.getDslSnapshot();
   return {
     tick: world.tick,
     maxGeneration: world.maxGeneration,
@@ -280,6 +292,11 @@ export function packObservatoryPacket(world: PelagosWorld): ObservatoryPacket {
     oceanStats: {
       meanSalinityPsu: Math.round(5 + world.fluid.meanSalinity * 60),
       haloclineDeltaPsu: Math.round(world.fluid.haloclineContrast * 60),
+    },
+    dslStats: {
+      meanDepthPct: Math.round(dsl.meanDepthNorm * 100),
+      migratorCount: dsl.migratorCount,
+      chorusActive: dsl.chorusActive,
     },
   };
 }
@@ -417,10 +434,12 @@ export function packWorldFrame(
     aBuf[o + 5] = acousticKindToCode(w.kind);
     aBuf[o + 6] = w.hue;
     aBuf[o + 7] = w.alpha;
+    aBuf[o + 8] = w.freqHz;
     aCount++;
   }
 
   const dLight = world.getDiurnalLight();
+  const dsl = world.getDslSnapshot();
   const sunWest = world.config.sunlight * world.config.westSunlightMultiplier * dLight;
   const sunEast = world.config.sunlight * world.config.eastSunlightMultiplier * dLight;
   const events = world.drainEvents();
@@ -442,6 +461,11 @@ export function packWorldFrame(
     diurnalPhaseLabel: world.getDiurnalPhaseLabel(),
     sunlight: world.config.sunlight,
     diurnalCycle: world.config.diurnalCycle,
+    dslMeanDepthPct: Math.round(dsl.meanDepthNorm * 100),
+    dslBandMinY: dsl.bandMinY,
+    dslBandMaxY: dsl.bandMaxY,
+    dslMigratorCount: dsl.migratorCount,
+    dslChorusActive: dsl.chorusActive,
     sunWest,
     sunEast,
     ventIntensity: world.config.ventIntensity,
@@ -498,7 +522,8 @@ export type SimCommand =
   | { type: 'restoreEpoch'; index: number }
   | { type: 'importSnapshot'; snapshot: WorldSnapshotV1 }
   | { type: 'startJump'; ticks: number }
-  | { type: 'requestExportSnapshot'; requestId: number };
+  | { type: 'requestExportSnapshot'; requestId: number }
+  | { type: 'requestExportWav'; requestId: number; durationSec: number };
 
 export type WorkerInMessage =
   | {
@@ -519,6 +544,14 @@ export type WorkerInMessage =
       buffers: FrameBuffers;
     };
 
+export interface ExportWavPayload {
+  events: AcousticClipEvent[];
+  durationSec: number;
+  fluidEnergy: number;
+  ventIntensity: number;
+  vents: HydrothermalVent[];
+}
+
 export type WorkerOutMessage =
   | {
       type: 'frame';
@@ -528,6 +561,11 @@ export type WorkerOutMessage =
       type: 'exportSnapshot';
       requestId: number;
       snapshot: WorldSnapshotV1;
+    }
+  | {
+      type: 'exportWav';
+      requestId: number;
+      payload: ExportWavPayload;
     }
   | {
       type: 'error';

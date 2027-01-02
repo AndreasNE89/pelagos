@@ -125,7 +125,7 @@ describe('Thermohaline Salinity Stratification & Osmoregulation', () => {
   });
 
   it('runs Scenario 11 (Brine Abyss) stably with maintained stratification, telemetry, and oceanStats', () => {
-    expect(SCENARIOS.length).toBe(11);
+    expect(SCENARIOS.length).toBeGreaterThanOrEqual(12);
     const brineAbyss = getScenarioById('brine-abyss');
     expect(brineAbyss.id).toBe('brine-abyss');
     expect(brineAbyss.name).toBe('Brine Abyss');

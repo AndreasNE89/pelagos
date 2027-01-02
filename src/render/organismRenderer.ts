@@ -49,6 +49,7 @@ export interface OverlayState {
   cursorWorldY: number;
   cursorInCanvas: boolean;
   mode: OpticalMode;
+  observatoryOpen?: boolean;
 }
 
 const CALCIFY_OUTER_DASH = [2.2, 4.4];
@@ -310,6 +311,14 @@ export class OrganismRenderer {
 
     // 7. Calibrated screen-space optical scale bar + diurnal illumination phase
     this.drawScaleBar(ctx, camera, frame);
+    if (
+      !overlay.observatoryOpen &&
+      frame.diurnalCycle &&
+      frame.sunlight >= 0.25 &&
+      frame.dslMigratorCount >= 8
+    ) {
+      this.drawDslDepthBracket(ctx, camera, frame);
+    }
   }
 
   private stepAndDrawMotes(
@@ -1172,6 +1181,53 @@ export class OrganismRenderer {
 
     ctx.textAlign = 'left';
     ctx.fillText(label, padX, lineY - 9 * this.dpr);
+    ctx.restore();
+  }
+
+  /** Ultra-delicate screen-space right-edge echosounder bracket marking the Deep Scattering Layer. */
+  private drawDslDepthBracket(
+    ctx: CanvasRenderingContext2D,
+    camera: Camera,
+    frame: RenderFramePacket
+  ): void {
+    const scale = camera.getScale() * this.dpr;
+    const ty = camera.viewHeight * 0.5 * this.dpr - camera.y * scale;
+    const x = this.canvas.width - 14 * this.dpr;
+    const topClamp = 84 * this.dpr;
+    const botClamp = this.canvas.height - (camera.viewWidth < 1140 ? 124 : 76) * this.dpr;
+    const minY = Math.max(topClamp, Math.min(botClamp - 20 * this.dpr, frame.dslBandMinY * scale + ty));
+    const maxY = Math.min(botClamp, Math.max(minY + 20 * this.dpr, frame.dslBandMaxY * scale + ty));
+    const midY = (minY + maxY) * 0.5;
+    const chorus = frame.dslChorusActive;
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.strokeStyle = chorus ? 'rgba(235, 194, 102, 0.50)' : 'rgba(138, 212, 224, 0.34)';
+    ctx.lineWidth = 1.3 * this.dpr;
+    ctx.beginPath();
+    ctx.moveTo(x - 6 * this.dpr, minY);
+    ctx.lineTo(x, minY);
+    ctx.lineTo(x, maxY);
+    ctx.lineTo(x - 6 * this.dpr, maxY);
+    ctx.stroke();
+
+    ctx.setLineDash([2 * this.dpr, 4 * this.dpr]);
+    ctx.strokeStyle = chorus ? 'rgba(235, 194, 102, 0.28)' : 'rgba(138, 212, 224, 0.16)';
+    ctx.beginPath();
+    ctx.moveTo(x - 28 * this.dpr, midY);
+    ctx.lineTo(x - 2 * this.dpr, midY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.font = `${10 * this.dpr}px "SF Mono", ui-monospace, Menlo, monospace`;
+    ctx.fillStyle = chorus ? 'rgba(235, 194, 102, 0.80)' : 'rgba(176, 224, 232, 0.64)';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(
+      `DSL ${frame.dslMeanDepthPct}%${chorus ? ' · chorus' : ''}`,
+      x - 6 * this.dpr,
+      minY - 4 * this.dpr
+    );
     ctx.restore();
   }
 }

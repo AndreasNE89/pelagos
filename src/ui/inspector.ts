@@ -197,7 +197,13 @@ export class SpecimenInspector {
     this.followBtn.textContent = following ? 'Following' : 'Follow';
   }
 
-  update(speciesName: string, creature: Creature | null, timeSec: number): void {
+  update(
+    speciesName: string,
+    creature: Creature | null,
+    timeSec: number,
+    diurnalLight = 1,
+    diurnalCycle = false
+  ): void {
     this.currentCreature = creature;
 
     if (!creature && !this.preserved) {
@@ -245,7 +251,7 @@ export class SpecimenInspector {
         Math.hypot(creature.vx, creature.vy)
       )} μm/s${symSuffix}`;
 
-      const behav = describeBehavior(creature);
+      const behav = describeBehavior(creature, diurnalLight, diurnalCycle);
       this.behaviorEl.textContent = behav.label;
       this.behaviorEl.className = `behavior-pill ${behav.tone}`;
 
@@ -550,7 +556,11 @@ export class SpecimenInspector {
   }
 }
 
-function describeBehavior(c: Creature): { label: string; tone: string } {
+function describeBehavior(
+  c: Creature,
+  diurnalLight: number,
+  diurnalCycle: boolean
+): { label: string; tone: string } {
   if (c.symbiontPartnerId !== null && c.symbiosisGlow > 0.18) {
     return c.symbiontRole === 'cleaner'
       ? { label: 'Cleaning symbiosis (+energy)', tone: 'teal' }
@@ -586,6 +596,19 @@ function describeBehavior(c: Creature): { label: string; tone: string } {
   }
   if (c.localNutrient > 0.5 && c.genome.trophic < 0.68) {
     return { label: 'Grazing nutrient plume', tone: 'teal' };
+  }
+  if (
+    diurnalCycle &&
+    c.genome.preferredTemp < 0.55 &&
+    c.genome.trophic < 0.65 &&
+    c.genome.photophore >= 0.42
+  ) {
+    if (diurnalLight >= 0.72 && c.y < 520) {
+      return { label: 'Descending to twilight refuge', tone: 'teal' };
+    }
+    if (diurnalLight <= 0.58 && c.y > 320) {
+      return { label: 'Ascending in dusk migration', tone: 'amber' };
+    }
   }
   if (c.lastOutputs[2] > 0.35) {
     return { label: 'Burst propulsion', tone: 'neutral' };

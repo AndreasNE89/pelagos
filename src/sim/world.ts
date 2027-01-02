@@ -33,12 +33,22 @@ import {
   AcousticSenseOut,
   AcousticTelemetry,
   AcousticWave,
+  acousticCodeToKind,
+  acousticKindToCode,
   clearAcousticPool,
   createAcousticPool,
   deriveCallSignature,
   senseAcousticWaves,
   stepAcousticWave,
 } from './acoustics';
+import {
+  DslSnapshot,
+  computeDslSnapshot,
+  computeDvmProfile,
+  computeDvmTargetDepth,
+  getPredatorSightMultiplier,
+} from './dvm';
+import { AcousticClipEvent } from '../audio/wavRecorder';
 import {
   CreatureFluidEnv,
   FluidField,
@@ -150,6 +160,15 @@ export class PelagosWorld {
   private acousticEchoesBuckets = new Float32Array(60);
   private lastAcousticEventTick = -999;
   private lastEchoEventTick = -999;
+  // Zero-GC circular ring buffer logging recent bioacoustic events for lossless WAV field recordings
+  private readonly audioLogCap = 96;
+  private audioLogTime = new Float32Array(96);
+  private audioLogFreq = new Float32Array(96);
+  private audioLogKind = new Uint8Array(96);
+  private audioLogX = new Float32Array(96);
+  private audioLogIntensity = new Float32Array(96);
+  private audioLogHead = 0;
+  private audioLogCount = 0;
   private lastEpochCaptureTick = -9999;
   private suppressEpochAutoCapture = false;
   private suppressPuzzlePacketBuild = false;
@@ -1511,6 +1530,61 @@ export class PelagosWorld {
     this.acousticEchoesBuckets.fill(0);
     this.lastAcousticEventTick = -999;
     this.lastEchoEventTick = -999;
+    this.audioLogHead = 0;
+    this.audioLogCount = 0;
+  }
+
+  private logAudioEvent(
+    kind: 'click' | 'chirp' | 'song' | 'alarm' | 'echo',
+    freqHz: number,
+    wx: number,
+    intensity: number
+  ): void {
+    const i = this.audioLogHead;
+    this.audioLogTime[i] = this.simTime;
+    this.audioLogFreq[i] = freqHz;
+    this.audioLogKind[i] = acousticKindToCode(kind);
+    this.audioLogX[i] = wx;
+    this.audioLogIntensity[i] = intensity;
+    this.audioLogHead = (i + 1) % this.audioLogCap;
+    if (this.audioLogCount < this.audioLogCap) this.audioLogCount++;
+  }
+
+  /** Export the last `durationSec` seconds of logged simulation acoustics for lossless WAV rendering. */
+  exportAudioClipPayload(durationSec = 8): {
+    events: AcousticClipEvent[];
+    durationSec: number;
+    fluidEnergy: number;
+    ventIntensity: number;
+    vents: HydrothermalVent[];
+  } {
+    const dur = clamp(durationSec, 2, 16);
+    const windowStart = this.simTime - dur;
+    const events: AcousticClipEvent[] = [];
+    for (let k = 0; k < this.audioLogCount; k++) {
+      const idx = (this.audioLogHead - this.audioLogCount + k + this.audioLogCap) % this.audioLogCap;
+      const t = this.audioLogTime[idx];
+      if (t < windowStart || t > this.simTime) continue;
+      events.push({
+        relTimeSec: clamp(t - windowStart, 0, dur - 0.05),
+        freqHz: this.audioLogFreq[idx],
+        kind: acousticCodeToKind(this.audioLogKind[idx]),
+        pan: clamp((this.audioLogX[idx] / WORLD_WIDTH) * 2 - 1, -0.88, 0.88),
+        intensity: this.audioLogIntensity[idx],
+      });
+    }
+    return {
+      events,
+      durationSec: dur,
+      fluidEnergy: clamp(Math.sqrt(this.fluid.meanKineticEnergy) / 28, 0, 1.5),
+      ventIntensity: this.config.ventIntensity,
+      vents: this.vents.map((v) => ({ ...v })),
+    };
+  }
+
+  /** Zero-allocation Deep Scattering Layer summary for telemetry, acoustics, and darkfield overlays. */
+  getDslSnapshot(): DslSnapshot {
+    return computeDslSnapshot(this.creatures, this.getDiurnalLight(), this.getDiurnalPhaseLabel());
   }
 
   private rollAcousticBuckets(): void {
@@ -1548,6 +1622,7 @@ export class PelagosWorld {
     w.reflectedMask = 0x3f;
     this.acousticEchoesInBucket++;
     this.totalReefEchoes++;
+    this.logAudioEvent('echo', echo.freqHz, echo.x, clamp(echo.alpha * 1.1, 0.2, 0.7));
 
     if (this.tick - this.lastEchoEventTick >= 16) {
       this.lastEchoEventTick = this.tick;
@@ -1591,6 +1666,7 @@ export class PelagosWorld {
       c.biolumFlash = Math.min(1, Math.max(c.biolumFlash, 0.42 + g.photophore * 0.22));
     }
     this.acousticCallsInBucket++;
+    this.logAudioEvent(sig.kind, sig.freqHz, c.x, stressed ? 0.82 : 0.62);
 
     const minSpacing = sig.kind === 'song' ? 18 : sig.kind === 'click' ? 9 : 14;
     if (this.tick - this.lastAcousticEventTick >= minSpacing) {
@@ -1630,6 +1706,7 @@ export class PelagosWorld {
     w.reflectedMask = 0;
     this.acousticCallsInBucket++;
     this.lastAcousticEventTick = this.tick;
+    this.logAudioEvent('click', 960, px, 0.95);
     this.pendingEvents.push({
       type: 'acoustic',
       x: px,
@@ -1819,14 +1896,19 @@ export class PelagosWorld {
     let cleanerHostCandidate: Creature | null = null;
     let cleanerHostBestDist = Infinity;
 
-    const sightR = g.eyeRange;
+    const dLightNow = this.getDiurnalLight();
+    const isDiurnalDvm = this.config.diurnalCycle && this.config.sunlight >= 0.25;
+    const isPredatory = g.trophic > 0.5;
+    // Visual predators lose a little sight range in deep dark water during bright daylight
+    const sightR =
+      g.eyeRange *
+      (isPredatory ? getPredatorSightMultiplier(c.y, dLightNow, isDiurnalDvm) : 1.0);
     const sightR2 = sightR * sightR;
     const gx = clamp(Math.floor((c.x / WORLD_WIDTH) * GRID_COLS), 0, GRID_COLS - 1);
     const gy = clamp(Math.floor((c.y / WORLD_HEIGHT) * GRID_ROWS), 0, GRID_ROWS - 1);
     const cellSpan = Math.min(4, Math.ceil(sightR / (WORLD_WIDTH / GRID_COLS)));
 
     const cBodyR = 7.5 * g.bodyScale;
-    const isPredatory = g.trophic > 0.5;
     const isCleaner = g.trophic < 0.42 && g.bodyScale < 1.18 && g.ciliaDensity >= 0.22;
     const canReproduceReady = c.energy > g.reproEnergy * 0.78 && c.mateCooldown <= 0 && c.age > 2.2;
 
@@ -2173,15 +2255,37 @@ export class PelagosWorld {
       this.fluid.addPheromoneA(c.x, c.y, 0.09, 18);
     }
 
+    // Emergent phototactic Diel Vertical Migration (Deep Scattering Layer)
+    if (isDiurnalDvm && threatMag < 0.42) {
+      const dvmProf = computeDvmProfile(g);
+      if (dvmProf.strength > 0) {
+        const target = computeDvmTargetDepth(dvmProf, dLightNow);
+        const targetY = target.targetNormY * WORLD_HEIGHT;
+        const dyTarget = targetY - c.y;
+        const distNorm = clamp(Math.abs(dyTarget) / 140, 0, 1);
+        if (distNorm > 0.14) {
+          const dirY = dyTarget >= 0 ? 1 : -1;
+          const pull = target.strength * distNorm * (dvmProf.role === 'migrator' ? 1.0 : 0.48);
+          socialPushY += dirY * 14.5 * pull;
+          socialTurn += cosA * dirY * 0.58 * pull;
+        }
+        // Twilight acoustic-bioluminescent scattering chorus during Dusk/Dawn transitions
+        if (dvmProf.role === 'migrator' && dLightNow <= 0.62 && dLightNow >= 0.3) {
+          c.biolumFlash = Math.min(1, Math.max(c.biolumFlash, 0.24 * g.photophore));
+        }
+      }
+    }
+
     // Emergent vocalization: alarm pings, predator sonar clicks, schooling chirps & pelagic medusa songs
     if (c.acousticCooldown <= 0 && !this.fluid.isSolidWorld(c.x, c.y)) {
+      const inTwilightChorus = isDiurnalDvm && dLightNow <= 0.64 && g.photophore >= 0.42;
       if (threatMag > 0.42 && this.rng.chance(0.32)) {
         this.emitCreatureCall(c, true);
       } else if (isPredatory && (leftFood + rightFood > 0.08 || this.rng.chance(0.09))) {
         this.emitCreatureCall(c, false);
       } else if (
-        (schoolCount > 0 || nextCourtshipTarget !== null || ac.heardChorus) &&
-        this.rng.chance(0.11)
+        (schoolCount > 0 || nextCourtshipTarget !== null || ac.heardChorus || inTwilightChorus) &&
+        this.rng.chance(inTwilightChorus ? 0.16 : 0.11)
       ) {
         this.emitCreatureCall(c, false);
       } else if (g.bodyPlan >= 0.56 && g.bodyScale >= 1.02 && this.rng.chance(0.12)) {
@@ -2894,6 +2998,7 @@ export class PelagosWorld {
       reefCoveragePct: this.fluid.computeReefCoveragePct(),
       meanSalinity: this.fluid.meanSalinity,
       haloclineContrast: this.fluid.haloclineContrast,
+      dslDepth: this.getDslSnapshot().meanDepthNorm,
     });
 
     if (this.telemetry.length > 240) {
@@ -2925,6 +3030,7 @@ export class PelagosWorld {
     }
 
     // Evaluate macro-ecological transitions and record naturalist bulletins
+    const dslSnap = this.config.diurnalCycle ? this.getDslSnapshot() : null;
     const bulletin = this.ecology.evaluate(
       this.tick,
       this.maxGeneration,
@@ -2932,7 +3038,9 @@ export class PelagosWorld {
       this.taxonomy,
       this.creatures,
       this.activePuzzle ? 0 : this.totalReefAccreted,
-      this.activePuzzle ? 0 : this.totalReefEroded
+      this.activePuzzle ? 0 : this.totalReefEroded,
+      dslSnap ? dslSnap.meanDepthNorm : undefined,
+      dslSnap ? dslSnap.migratorCount : 0
     );
     if (bulletin) {
       this.latestBulletin = bulletin;

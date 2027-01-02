@@ -27,8 +27,9 @@ describe('PelagosWorld Simulation & Evolution', () => {
     expect(a.fluid.meanNutrients).toBeCloseTo(b.fluid.meanNutrients, 6);
   });
 
-  it('sustains living ecosystems and reproduces across multiple generations in every scenario', () => {
-    for (const scenario of SCENARIOS) {
+  it.each(SCENARIOS.map((s) => [s.id, s] as const))(
+    'sustains living ecosystems and reproduces across multiple generations in scenario %s',
+    (_id, scenario) => {
       const world = new PelagosWorld(scenario.seed);
       world.loadScenario(scenario);
 
@@ -44,8 +45,9 @@ describe('PelagosWorld Simulation & Evolution', () => {
         expect(Number.isFinite(c.y)).toBe(true);
         expect(Number.isFinite(c.energy)).toBe(true);
       }
-    }
-  }, 30000);
+    },
+    30000
+  );
 
   it('isolates populations across the Allopatric Divide barrier and triggers real speciation', () => {
     const world = new PelagosWorld();

@@ -155,6 +155,17 @@ export class HydrophoneAudio {
     return true;
   }
 
+  /** Populate frequency-domain FFT bins (length <= 128) for the rolling Bioacoustics spectrogram. */
+  getFrequencySpectrum(out: Uint8Array<ArrayBuffer>): boolean {
+    if (!this.enabled || !this.analyser) return false;
+    this.analyser.getByteFrequencyData(out);
+    return true;
+  }
+
+  getSampleRate(): number {
+    return this.ctx?.sampleRate ?? 44100;
+  }
+
   private buildGraph(ctx: AudioContext): void {
     const master = ctx.createGain();
     master.gain.value = 0.0001;
@@ -164,7 +175,7 @@ export class HydrophoneAudio {
     preMix.gain.value = 1.0;
 
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 128;
+    analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.65;
 
     preMix.connect(analyser);

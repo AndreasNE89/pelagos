@@ -24,6 +24,7 @@ import { OrganismRenderer, OverlayState } from '../render/organismRenderer';
 import { captureSpecimenPlate } from '../render/plateCapture';
 import { ClipRecorder } from '../render/clipRecorder';
 import { HydrophoneAudio } from '../audio/hydrophone';
+import { downloadBinaryArtifact, synthesizeHydrophoneWav } from '../audio/wavRecorder';
 import { SpecimenInspector } from './inspector';
 import { ObservatoryDrawer } from './observatory';
 import { GenomeLab } from './genomeLab';
@@ -322,6 +323,9 @@ export class PelagosApp {
       },
       onSonarPing: () => {
         this.emitSonarPing(this.camera.x, this.camera.y);
+      },
+      onExportWav: () => {
+        void this.exportHydrophoneWav();
       },
     });
 
@@ -752,6 +756,38 @@ export class PelagosApp {
       'image/svg+xml;charset=utf-8'
     );
     this.showToast('Saved cladogram SVG monograph');
+  }
+
+  private async exportHydrophoneWav(): Promise<void> {
+    const frame = this.sim.getFrame();
+    const payload = await this.sim.exportWavPayloadAsync(8);
+    const vis = this.camera.getVisibleHalfExtents();
+    const viewport = {
+      camX: this.camera.x,
+      camY: this.camera.y,
+      visHalfW: vis.halfW,
+      visHalfH: vis.halfH,
+      zoom: this.camera.zoom,
+    };
+    let ventProx = 0;
+    for (let i = 0; i < payload.vents.length; i++) {
+      const v = payload.vents[i];
+      const d = Math.hypot(v.x - viewport.camX, v.y - viewport.camY);
+      ventProx = Math.min(1, ventProx + (v.strength * payload.ventIntensity) / (1 + d / 420));
+    }
+    const wavBytes = synthesizeHydrophoneWav(payload.events, {
+      durationSec: payload.durationSec,
+      sampleRate: 22050,
+      ventProximity: ventProx * 0.55,
+      fluidEnergy: payload.fluidEnergy,
+    });
+    const slug = frame.puzzle ? this.formatPuzzleSlug(frame.puzzle) : frame.scenarioId;
+    downloadBinaryArtifact(
+      wavBytes,
+      `pelagos-hydrophone-${slug}-t${frame.tick}.wav`,
+      'audio/wav'
+    );
+    this.showToast(`Saved ${payload.durationSec}s WAV (${payload.events.length} calls)`);
   }
 
   private exportTelemetryCsv(): void {
@@ -1624,6 +1660,7 @@ export class PelagosApp {
       cursorWorldY: this.cursorWorldY,
       cursorInCanvas: this.cursorInCanvas,
       mode: this.mode,
+      observatoryOpen: this.observatory.getOpen(),
     };
     this.organismRenderer.render(frame, this.camera, overlay, this.paused ? 0 : rawDt);
 
@@ -1660,6 +1697,13 @@ export class PelagosApp {
       frame.ventIntensity
     );
     this.drawAudioScope();
+    if (this.frameCounter % 2 === 0) {
+      this.observatory.updateSpectrogram(
+        frame,
+        this.audio.isEnabled() ? (bins) => this.audio.getFrequencySpectrum(bins) : null,
+        this.audio.getSampleRate()
+      );
+    }
 
     const bul = frame.latestBulletin;
     if (
@@ -1677,7 +1721,13 @@ export class PelagosApp {
     }
 
     if (this.frameCounter % 3 === 0) {
-      this.inspector.update(frame.inspectedSpeciesName, inspected, nowMs / 1000);
+      this.inspector.update(
+        frame.inspectedSpeciesName,
+        inspected,
+        nowMs / 1000,
+        frame.diurnalLight,
+        frame.diurnalCycle
+      );
       this.puzzleHud.setInspectorOpen(!this.inspector.root.classList.contains('hidden'));
       this.puzzleHud.update(frame.puzzle);
       this.syncPuzzleDockState(frame.puzzle);

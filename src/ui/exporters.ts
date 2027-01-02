@@ -241,7 +241,7 @@ export function buildCladogramMonographSvg(obs: ObservatoryPacket, title: string
 }
 
 const TELEMETRY_CSV_HEADER =
-  'tick,sim_time_sec,total_pop,phototrophs,omnivores,predators,living_species,shannon_h,mean_size,mean_armor,mean_temp_pref,mean_brain_units,mean_nutrients,mean_speed,reef_coverage_pct,mean_salinity_psu,halocline_delta_psu';
+  'tick,sim_time_sec,total_pop,phototrophs,omnivores,predators,living_species,shannon_h,mean_size,mean_armor,mean_temp_pref,mean_brain_units,mean_nutrients,mean_speed,reef_coverage_pct,mean_salinity_psu,halocline_delta_psu,dsl_depth_pct';
 
 /**
  * Builds a clean, deterministic CSV table from the observatory's live telemetry series,
@@ -277,6 +277,7 @@ export function buildTelemetryCsv(obs: ObservatoryPacket): string {
         finiteOr(p.reefCoveragePct, 0).toFixed(2),
         meanSalPsu.toFixed(2),
         haloclineDeltaPsu.toFixed(2),
+        (finiteOr(p.dslDepth, 0.5) * 100).toFixed(1),
       ].join(',')
     );
   }

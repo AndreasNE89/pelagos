@@ -3,6 +3,7 @@ import { getScenarioById } from './scenarios';
 import { executeWorldCommand } from './commandRunner';
 import {
   CREATURE_STRIDE,
+  ExportWavPayload,
   FrameBuffers,
   ObservatoryPacket,
   RenderFramePacket,
@@ -73,6 +74,7 @@ export class SimClient {
   private nextRequestId = 1;
   private expectedPuzzleRunId = 0;
   private pendingExports = new Map<number, (snap: WorldSnapshotV1) => void>();
+  private pendingWavExports = new Map<number, (payload: ExportWavPayload) => void>();
   private lastJumpingRemaining = 0;
 
   private smoothedFps = 60;
@@ -143,6 +145,15 @@ export class SimClient {
       if (resolve) {
         this.pendingExports.delete(msg.requestId);
         resolve(msg.snapshot);
+      }
+      return;
+    }
+
+    if (msg.type === 'exportWav') {
+      const resolve = this.pendingWavExports.get(msg.requestId);
+      if (resolve) {
+        this.pendingWavExports.delete(msg.requestId);
+        resolve(msg.payload);
       }
       return;
     }
@@ -268,6 +279,13 @@ export class SimClient {
         if (resolve) {
           this.pendingExports.delete(requestId);
           resolve(snapshot);
+        }
+      },
+      onExportWav: (requestId: number, payload: ExportWavPayload) => {
+        const resolve = this.pendingWavExports.get(requestId);
+        if (resolve) {
+          this.pendingWavExports.delete(requestId);
+          resolve(payload);
         }
       },
     };
@@ -548,6 +566,15 @@ export class SimClient {
     return new Promise<WorldSnapshotV1>((resolve) => {
       this.pendingExports.set(requestId, resolve);
       this.enqueue({ type: 'requestExportSnapshot', requestId });
+      this.forceObservatoryNext = true;
+    });
+  }
+
+  exportWavPayloadAsync(durationSec = 8): Promise<ExportWavPayload> {
+    const requestId = this.nextRequestId++;
+    return new Promise<ExportWavPayload>((resolve) => {
+      this.pendingWavExports.set(requestId, resolve);
+      this.enqueue({ type: 'requestExportWav', requestId, durationSec });
       this.forceObservatoryNext = true;
     });
   }

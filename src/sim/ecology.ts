@@ -15,6 +15,7 @@ const COOLDOWNS: Record<EcologyEventKind, number> = {
   swarm: 600,
   symbiosis: 660,
   geomorph: 780,
+  dsl: 720,
 };
 
 /**
@@ -26,12 +27,14 @@ export class EcologyDetector {
   private lastDominantSpeciesId: number | null = null;
   private lastAccretedMilestone = 0;
   private lastErodedMilestone = 0;
+  private lastDslState: 'mid' | 'surface' | 'deep' = 'mid';
 
   reset(): void {
     this.lastFired.clear();
     this.lastDominantSpeciesId = null;
     this.lastAccretedMilestone = 0;
     this.lastErodedMilestone = 0;
+    this.lastDslState = 'mid';
   }
 
   private isReady(kind: EcologyEventKind, tick: number): boolean {
@@ -63,7 +66,9 @@ export class EcologyDetector {
     taxonomy: TaxonomyRegistry,
     creatures: readonly Creature[],
     totalReefAccreted = 0,
-    totalReefEroded = 0
+    totalReefEroded = 0,
+    dslDepthNorm?: number,
+    dslMigratorCount = 0
   ): EcologicalBulletin | null {
     if (tick < 150 || telemetry.length < 2) return null;
 
@@ -277,6 +282,36 @@ export class EcologyDetector {
           tick,
           maxGeneration,
           172
+        );
+      }
+    }
+
+    // 9. Deep Scattering Layer phototactic vertical migration pulses
+    if (
+      dslDepthNorm !== undefined &&
+      dslMigratorCount >= 12 &&
+      this.isReady('dsl', tick)
+    ) {
+      if (dslDepthNorm <= 0.39 && this.lastDslState !== 'surface') {
+        this.lastDslState = 'surface';
+        return this.fire(
+          'dsl',
+          'Dusk scattering ascent',
+          `${dslMigratorCount} bioluminescent migrators rose to ${Math.round(dslDepthNorm * 100)}% depth`,
+          tick,
+          maxGeneration,
+          208
+        );
+      }
+      if (dslDepthNorm >= 0.61 && this.lastDslState !== 'deep') {
+        this.lastDslState = 'deep';
+        return this.fire(
+          'dsl',
+          'Dawn scattering descent',
+          `${dslMigratorCount} migrators settled to ${Math.round(dslDepthNorm * 100)}% twilight refuge`,
+          tick,
+          maxGeneration,
+          248
         );
       }
     }

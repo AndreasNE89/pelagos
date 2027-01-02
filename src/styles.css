@@ -1691,6 +1691,39 @@ input[type='range']:disabled {
   align-items: center;
 }
 
+.inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.spectrogram-wrap {
+  position: relative;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  overflow: hidden;
+  background: #051018;
+}
+
+.spectrogram-canvas {
+  display: block;
+  width: 100%;
+  height: 58px;
+}
+
+.spectrogram-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 2px 7px 3px;
+  border-top: 1px solid rgba(233, 229, 218, 0.08);
+  background: rgba(5, 13, 20, 0.85);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1.25;
+  color: var(--salt-muted);
+}
+
 .foodweb-block {
   display: flex;
   flex-direction: column;
@@ -2501,8 +2534,8 @@ input:focus-visible {
   }
   .trial-picker-btn,
   .scenario-select {
-    max-width: 114px;
-    font-size: 12px;
+    max-width: 136px;
+    font-size: 11.5px;
   }
 }
 
